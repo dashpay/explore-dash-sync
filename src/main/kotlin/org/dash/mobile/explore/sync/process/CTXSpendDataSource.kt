@@ -6,6 +6,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import okhttp3.OkHttpClient
@@ -28,8 +29,28 @@ import java.time.format.DateTimeFormatter
 import java.util.concurrent.TimeUnit
 import kotlin.let
 
+// CTX authenticates with these two custom headers rather than Authorization.
+// Used for the request annotations, the credential lookup and the log redaction
+// below, so the three cannot drift apart.
+private const val HEADER_API_KEY = "X-Api-Key"
+private const val HEADER_API_SECRET = "X-Api-Secret"
+
 private const val BASE_URL = "https://spend.ctx.com/"
 private const val STAGING_BASE_URL = "https://staging.spend.ctx.com/"
+
+// The dcg/locations endpoint returns every location in a single unpaginated
+// response. It took 10-13s through Nov 1, timed out against the old 30s limit in
+// production on 2026-11-14, and on 2026-11-18 ran 110s before answering. The limit
+// has to clear that by a wide margin; the function itself gets 3600s.
+private const val READ_TIMEOUT_SECONDS = 240L
+private const val CONNECT_TIMEOUT_SECONDS = 20L
+private const val WRITE_TIMEOUT_SECONDS = 20L
+
+// Transient-failure retry policy for CTX API calls.
+private const val MAX_ATTEMPTS = 3
+private const val INITIAL_RETRY_DELAY_MS = 5_000L
+private const val HTTP_TOO_MANY_REQUESTS = 429
+private const val HTTP_SERVER_ERROR = 500
 
 /**
  * Import data from CTXSpend API
@@ -60,16 +81,16 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
         @GET("merchants")
         suspend fun getAllMerchants(
-            @Header("X-Api-Key") apiKey: String,
-            @Header("X-Api-Secret") appKey: String,
+            @Header(HEADER_API_KEY) apiKey: String,
+            @Header(HEADER_API_SECRET) appKey: String,
             @Query("perPage") perPage: Int = 20,
             @Query("page") page: Int = 1
         ): MerchantsResponse
 
         @GET("dcg/locations")
         suspend fun getAllMerchantLocations(
-            @Header("X-Api-Key") apiKey: String,
-            @Header("X-Api-Secret") appKey: String,
+            @Header(HEADER_API_KEY) apiKey: String,
+            @Header(HEADER_API_SECRET) appKey: String,
         ): JsonArray
     }
 
@@ -81,13 +102,17 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
             .create()
 
         val okHttpClient = OkHttpClient.Builder()
-            .connectTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(20, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .also { client ->
                 val logging = HttpLoggingInterceptor { message -> println(message) }
                 logging.level = loggingLevel
                 logging.redactHeader("Authorization")
+                // Without these, HEADERS/BODY level writes the CTX credentials in
+                // plaintext to Cloud Logging on every request.
+                logging.redactHeader(HEADER_API_KEY)
+                logging.redactHeader(HEADER_API_SECRET)
                 client.addInterceptor(logging)
             }
             .build()
@@ -104,10 +129,54 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     var inactive = 0
     var invalid = 0
 
+    /**
+     * Runs [block], retrying transient failures with exponential backoff.
+     *
+     * Retried: [IOException] (socket timeouts, connection resets) and HTTP 429 or 5xx,
+     * which is what CTX returns when it is overloaded - on 2026-11-18 dcg/locations
+     * answered 503 after 110s. Not retried: 4xx, which means the request itself is
+     * wrong and would fail again identically.
+     *
+     * If every attempt fails the final exception propagates, so the sync fails loudly
+     * rather than publishing a partial database.
+     */
+    private suspend fun <T> withRetry(
+        description: String,
+        attempts: Int = MAX_ATTEMPTS,
+        initialDelayMillis: Long = INITIAL_RETRY_DELAY_MS,
+        block: suspend () -> T
+    ): T {
+        var delayMillis = initialDelayMillis
+        repeat(attempts - 1) { attempt ->
+            try {
+                return block()
+            } catch (ex: Exception) {
+                // Also rethrows CancellationException, which must never be swallowed.
+                if (!isRetryable(ex)) {
+                    throw ex
+                }
+                logger.warn(
+                    "$description failed (attempt ${attempt + 1} of $attempts): ${ex.message}" +
+                        " - retrying in ${delayMillis}ms"
+                )
+                delay(delayMillis)
+                delayMillis *= 2
+            }
+        }
+        return block()
+    }
+
+    /** Network faults, rate limiting and server errors are worth another attempt; 4xx is not. */
+    private fun isRetryable(ex: Exception) = when (ex) {
+        is IOException -> true
+        is HttpException -> ex.code() == HTTP_TOO_MANY_REQUESTS || ex.code() >= HTTP_SERVER_ERROR
+        else -> false
+    }
+
     override fun getRawData(): Flow<MerchantData> = flow {
         val properties = getProperties()
-        val apiKey = properties.getProperty("X-Api-Key")
-        val apiSecret = properties.getProperty("X-Api-Secret")
+        val apiKey = properties.getProperty(HEADER_API_KEY)
+        val apiSecret = properties.getProperty(HEADER_API_SECRET)
         require(apiKey.isNotEmpty())
         require(apiSecret.isNotEmpty())
 
@@ -122,12 +191,16 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
         while (currentPageIndex < totalPages) {
             try {
-                val response = apiService.getAllMerchants(
-                    apiKey,
-                    apiSecret,
-                    pageSize,
-                    currentPageIndex
-                )
+                // A failed page does not advance currentPageIndex, so the retries have
+                // to be bounded here - otherwise the loop would reissue it forever.
+                val response = withRetry("CTXSpend merchants page $currentPageIndex") {
+                    apiService.getAllMerchants(
+                        apiKey,
+                        apiSecret,
+                        pageSize,
+                        currentPageIndex
+                    )
+                }
 
                 if (!response.result.isJsonNull && !response.result.isEmpty) {
                     val responseData = response.result
@@ -157,8 +230,6 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
                     logger.error("error: $response")
                     break
                 }
-            } catch (ex: IOException) {
-                logger.error(ex.message, ex)
             } catch (ex: HttpException) {
                 logger.error(ex.message, ex)
                 throw ex
@@ -172,7 +243,9 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         merchantLocations.clear()
         // load locations
         var counter = 0
-        val locationResponse = apiService.getAllMerchantLocations(apiKey, apiSecret)
+        val locationResponse = withRetry("CTXSpend dcg/locations") {
+            apiService.getAllMerchantLocations(apiKey, apiSecret)
+        }
         val invalidLocations = linkedMapOf<String, JsonObject>()
 
         if (!locationResponse.isJsonNull && !locationResponse.isEmpty) {
