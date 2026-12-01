@@ -122,8 +122,10 @@ class MerchantLocationMerger(private val debug: Boolean) {
         if (debug) {
             saveMerchantDataToCsv(resultsNew, "dashspend-matched.csv")
         }
+        val matchedCtxIndices = matched.mapTo(HashSet()) { it.ctxIndex }
+        val matchedPiggyIndices = matched.mapTo(HashSet()) { it.piggyIndex }
         lists[0].forEachIndexed { index, ctxItem ->
-            if (matched.none { it.ctxIndex == index }) {
+            if (index !in matchedCtxIndices) {
                 MerchantNameNormalizer.add(ctxItem.name, ctxItem.logoLocation, ctxItem.merchantId)
                 val newItem = ctxItem.copy(
                     merchantId = MerchantNameNormalizer.getUniqueId(ctxItem.name!!),
@@ -136,7 +138,7 @@ class MerchantLocationMerger(private val debug: Boolean) {
         }
 
         lists[1].forEachIndexed { index, piggyCardsItem ->
-            if (matched.none { it.piggyIndex == index }) {
+            if (index !in matchedPiggyIndices) {
                 MerchantNameNormalizer.add(piggyCardsItem.name, piggyCardsItem.logoLocation, null)
                 val newItem: MerchantData = piggyCardsItem.copy(
                     name = MerchantNameNormalizer.getNormalizedName(piggyCardsItem.name),
@@ -612,27 +614,34 @@ class MerchantLocationMerger(private val debug: Boolean) {
         if (remainingPiggy > 0 && remainingCtx > 0) {
             logger.info("Step 2: Processing $remainingPiggy remaining locations")
             
-            // Create filtered datasets
-            val remainingPiggyData = piggyData.filterIndexed { index, _ -> 
-                !matchedPiggyIndices.contains(index) 
-            }
-            val remainingCtxData = ctxData.filterIndexed { index, _ -> 
-                !matchedCtxIndices.contains(index) 
-            }
-            
+            val nearbyIndex = ProximityIndex(
+                ctxData,
+                ctxData.indices.filter { it !in matchedCtxIndices },
+                parameters.maxDistance
+            )
+            // A match reports the first row equal to the matched one, as List.indexOf did:
+            // the two differ only when a source lists the same location twice.
+            val firstPiggyIndex = firstIndexOfEachRow(piggyData)
+            val firstCtxIndex = firstIndexOfEachRow(ctxData)
+
             // Process remaining locations with strict coordinate priority
-            remainingPiggyData.forEachIndexed { piggyIdx, piggyRow ->
+            piggyData.forEachIndexed { piggyIdx, piggyRow ->
+                if (piggyIdx in matchedPiggyIndices) {
+                    return@forEachIndexed
+                }
                 if (piggyRow.latitude == null || piggyRow.longitude == null) {
                     return@forEachIndexed
                 }
-                
-                // Very restrictive spatial filtering for coordinate priority
-                val nearbyCtx = spatialIndexFilter(
-                    piggyRow.latitude!!, 
-                    piggyRow.longitude!!, 
-                    remainingCtxData, 
-                    parameters.maxDistance
-                )
+                val piggyLat = piggyRow.latitude!!
+                val piggyLon = piggyRow.longitude!!
+
+                // Remaining CTX locations within maxDistance, in list order
+                val nearbyCtx = nearbyIndex.candidates(piggyLat, piggyLon).filter { ctxIdx ->
+                    val ctxRow = ctxData[ctxIdx]
+                    ctxRow.latitude != null && ctxRow.longitude != null &&
+                        haversineDistance(piggyLat, piggyLon, ctxRow.latitude!!, ctxRow.longitude!!) <=
+                        parameters.maxDistance
+                }
                 
                 if (nearbyCtx.isEmpty()) {
                     return@forEachIndexed
@@ -640,7 +649,8 @@ class MerchantLocationMerger(private val debug: Boolean) {
                 
                 val locationMatches = mutableListOf<MatchInfo>()
                 
-                nearbyCtx.forEach { ctxRow ->
+                nearbyCtx.forEach { ctxIdx ->
+                    val ctxRow = ctxData[ctxIdx]
                     val distance = haversineDistance(
                         piggyRow.latitude!!, piggyRow.longitude!!,
                         ctxRow.latitude ?: 0.0, ctxRow.longitude ?: 0.0
@@ -681,8 +691,8 @@ class MerchantLocationMerger(private val debug: Boolean) {
                     
                     // Create match record
                     val matchInfo = MatchInfo(
-                        piggyIndex = piggyData.indexOf(piggyRow),
-                        ctxIndex = ctxData.indexOf(ctxRow),
+                        piggyIndex = firstPiggyIndex.getValue(piggyRow),
+                        ctxIndex = firstCtxIndex.getValue(ctxRow),
                         distanceMiles = distance,
                         nameSimilarity = nameSim,
                         addressSimilarity = streetAddrSim,
@@ -713,20 +723,11 @@ class MerchantLocationMerger(private val debug: Boolean) {
         return allMatches
     }
 
-    private fun spatialIndexFilter(
-        lat: Double, 
-        lon: Double, 
-        ctxData: List<MerchantData>, 
-        maxDistance: Double
-    ): List<MerchantData> {
-        return ctxData.filter { ctxRow ->
-            if (ctxRow.latitude == null || ctxRow.longitude == null) {
-                false
-            } else {
-                val distance = haversineDistance(lat, lon, ctxRow.latitude!!, ctxRow.longitude!!)
-                distance <= maxDistance
-            }
-        }
+    /** Maps each distinct row to the index of its first occurrence in [data]. */
+    private fun firstIndexOfEachRow(data: List<MerchantData>): Map<MerchantData, Int> {
+        val firstIndex = HashMap<MerchantData, Int>(data.size * 2)
+        data.forEachIndexed { index, row -> firstIndex.putIfAbsent(row, index) }
+        return firstIndex
     }
 
     private fun advancedNameSimilarity(name1: String?, name2: String?): Double {
