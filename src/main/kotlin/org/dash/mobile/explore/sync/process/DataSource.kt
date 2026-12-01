@@ -14,10 +14,20 @@ import org.dash.mobile.explore.sync.notice
 import org.dash.mobile.explore.sync.process.data.Data
 import org.dash.mobile.explore.sync.slack.SlackMessenger
 import org.slf4j.Logger
+import kotlinx.coroutines.delay
+import retrofit2.HttpException
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStreamReader
 import java.sql.PreparedStatement
 import java.util.Properties
+
+// Transient-failure retry policy shared by the API data sources.
+private const val MAX_ATTEMPTS = 3
+private const val INITIAL_RETRY_DELAY_MS = 5_000L
+
+private const val HTTP_TOO_MANY_REQUESTS = 429
+private const val HTTP_SERVER_ERROR = 500
 
 abstract class DataSource<T>(val slackMessenger: SlackMessenger, val debugMode: Boolean) where T : Data {
 
@@ -74,6 +84,49 @@ abstract class DataSource<T>(val slackMessenger: SlackMessenger, val debugMode: 
             logger.error("$inKey is not a JSON primitive (${inData.get(inKey)})")
             throw ex
         }
+    }
+
+    /**
+     * Runs [block], retrying transient failures with exponential backoff.
+     *
+     * Retried: [IOException] (socket timeouts, connection resets) and HTTP 429 or 5xx,
+     * which is what an overloaded or still-starting API returns. Not retried: 4xx, which
+     * means the request itself is wrong and would fail again identically.
+     *
+     * If every attempt fails the final exception propagates, so the sync fails loudly
+     * rather than publishing a partial database.
+     */
+    protected suspend fun <R> withRetry(
+        description: String,
+        attempts: Int = MAX_ATTEMPTS,
+        initialDelayMillis: Long = INITIAL_RETRY_DELAY_MS,
+        block: suspend () -> R
+    ): R {
+        var delayMillis = initialDelayMillis
+        repeat(attempts - 1) { attempt ->
+            try {
+                return block()
+            } catch (ex: Exception) {
+                // Also rethrows CancellationException, which must never be swallowed.
+                if (!isRetryable(ex)) {
+                    throw ex
+                }
+                logger.warn(
+                    "$description failed (attempt ${attempt + 1} of $attempts): ${ex.message}" +
+                        " - retrying in ${delayMillis}ms"
+                )
+                delay(delayMillis)
+                delayMillis *= 2
+            }
+        }
+        return block()
+    }
+
+    /** Network faults, rate limiting and server errors are worth another attempt; 4xx is not. */
+    private fun isRetryable(ex: Exception) = when (ex) {
+        is IOException -> true
+        is HttpException -> ex.code() == HTTP_TOO_MANY_REQUESTS || ex.code() >= HTTP_SERVER_ERROR
+        else -> false
     }
 
     suspend fun getProperties(): Properties {

@@ -17,6 +17,10 @@ data class CombinedResult(
 class MerchantLocationMerger(private val debug: Boolean) {
     private val logger = LoggerFactory.getLogger(MerchantLocationMerger::class.java)!!
 
+    companion object {
+        private const val ONLINE_TYPE = "online"
+    }
+
     data class CoordinateMatch(
         val piggyIndex: Int,
         val ctxIndex: Int,
@@ -195,6 +199,71 @@ class MerchantLocationMerger(private val debug: Boolean) {
         }
         logger.info("deduped count: {} vs original count: {}", deduped.size, resultsNew.size)
         return CombinedResult(resultsNew, merchantProviderMap.values, matched)
+    }
+
+    /**
+     * Adds a provider that has only online records, such as CardsRelay, to an
+     * already-combined result. With no storefronts there is nothing to match by
+     * location, so each record joins by name:
+     *
+     *  - If [base] has an online record with the same normalized name, the provider is
+     *    attached to that merchant and the record keeps the better of the two savings.
+     *  - Otherwise the record is added as a new online merchant. Its id comes from
+     *    [MerchantNameNormalizer], so a merchant [base] has only as storefronts still
+     *    shares its id and gets this provider at those locations too.
+     *
+     * [base] is not modified: the sync publishes it unchanged in database versions
+     * whose wallets do not know this provider.
+     */
+    fun addOnlineOnlyProvider(base: CombinedResult, onlineOnly: List<MerchantData>): CombinedResult {
+        val merchants = ArrayList(base.merchants)
+        val providers = linkedMapOf<String, GiftCardProvider>()
+        base.giftCardProviders.forEach { providers["${it.merchantId}_${it.provider}"] = it }
+
+        // Index of each online record by name, built once: base holds over 100k records.
+        val onlineIndex = hashMapOf<String, Int>()
+        merchants.forEachIndexed { index, merchant ->
+            val name = merchant.name
+            if (merchant.type == ONLINE_TYPE && name != null) {
+                onlineIndex.putIfAbsent(name, index)
+            }
+        }
+
+        var attached = 0
+        onlineOnly.forEach { item ->
+            val sourceMerchantId = item.merchantId
+            val itemName = item.name
+            if (item.type != ONLINE_TYPE || itemName == null || sourceMerchantId == null) {
+                logger.warn("skipping record that is not an online merchant: {} from {}", itemName, item.source)
+                return@forEach
+            }
+            MerchantNameNormalizer.add(itemName, item.logoLocation, null)
+            val normalizedName = MerchantNameNormalizer.getNormalizedName(itemName) ?: itemName
+
+            val existingIndex = onlineIndex[normalizedName]
+            if (existingIndex != null) {
+                val existing = merchants[existingIndex]
+                merchants[existingIndex] = existing.copy(
+                    savingsPercentage = max(existing.savingsPercentage ?: 0, item.savingsPercentage ?: 0)
+                )
+                addGiftcardProvider(item.copy(merchantId = existing.merchantId), sourceMerchantId, providers)
+                attached++
+            } else {
+                val newItem = item.copy(
+                    merchantId = MerchantNameNormalizer.getUniqueId(itemName),
+                    name = normalizedName,
+                    logoLocation = MerchantNameNormalizer.getLogo(itemName)
+                )
+                onlineIndex[normalizedName] = merchants.size
+                merchants.add(newItem)
+                addGiftcardProvider(newItem, sourceMerchantId, providers)
+            }
+        }
+        logger.info(
+            "online-only provider: {} records, {} joined existing merchants, {} added",
+            onlineOnly.size, attached, merchants.size - base.merchants.size
+        )
+        return CombinedResult(merchants, providers.values.toList(), base.matchInfo)
     }
 
     private fun addGiftcardProvider(

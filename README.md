@@ -169,3 +169,12 @@ data class MerchantData(
 2. Beta version for DashSpend  for DashPay (android) = 11.2.1-2
 3. Production for DashSpend (CTX) for DashPay (android) >= 11.2.2 and Dash Wallet (iOS) >= 8.4 
 4. Production for DashSpend (CTX + PiggyCards)
+5. Production for DashSpend (CTX + PiggyCards + CardsRelay)
+
+Each sync publishes every version listed in `SyncProcessor.DATABASE_VERSIONS`. v4 is still
+written, without CardsRelay, because released wallets read `explore-v4.db` and treat any
+gift card provider they do not recognise as CTX. Only wallets that support CardsRelay should
+switch to `explore-v5.db`.
+
+CardsRelay v1 runs on Dash testnet only (`https://api-staging1.cardsrelay.com`), so production
+syncs skip it and `explore-v5.db` currently matches `explore-v4.db` in production.
