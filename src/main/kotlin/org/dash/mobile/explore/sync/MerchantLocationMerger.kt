@@ -184,21 +184,73 @@ class MerchantLocationMerger(private val debug: Boolean) {
         if (debug) {
             saveMerchantDataToCsv(resultsNew, "dashspend.csv")
         }
-        // Deduplicate by composite key: normalized name + 4dp lat/lon + type
-        val seen = HashSet<String>()
-        val deduped = resultsNew.filter { m ->
-            val normName = MerchantNameNormalizer.getNormalizedName(m.name) ?: ""
-            val lat = m.latitude?.let { "%.4f".format(Locale.US, it) } ?: "null"
-            val lon = m.longitude?.let { "%.4f".format(Locale.US, it) } ?: "null"
-            val key = "$normName|$lat|$lon|${m.type}"
-            val result = seen.add(key)
-            if (!result) {
-                logger.info("  non-matched duplicate found: {}, ({}, {}) from {}", normName, lat, lon, m.source)
-            }
-            result
-        }
+        val deduped = collapseDuplicateLocations(resultsNew)
         logger.info("deduped count: {} vs original count: {}", deduped.size, resultsNew.size)
-        return CombinedResult(resultsNew, merchantProviderMap.values, matched)
+        return CombinedResult(deduped, merchantProviderMap.values, matched)
+    }
+
+    /**
+     * Collapses records the wallet would show as one pin or list entry: same merchant,
+     * same normalized name, same type and the same coordinates to 4 decimal places
+     * (about 11 m). Online records carry no coordinates, so a merchant keeps one.
+     *
+     * These come from the sources themselves (CTX /locations returns some location ids
+     * more than once, and lists some storefronts under two ids; PiggyCards repeats some
+     * storefronts) and from CTX and PiggyCards records for one storefront that the
+     * matcher missed, usually because the CTX record has no street address.
+     *
+     * The first record of each group is kept, so a matched ("merged") record wins over
+     * a repeat of its CTX record. It takes the best savings in the group and, when it
+     * has no street address, the address of the first record that has one.
+     *
+     * Gift card providers are untouched: they are keyed by merchantId and built from
+     * every record, and since merchantId is part of the key, every merchantId still
+     * has at least one record.
+     */
+    internal fun collapseDuplicateLocations(merchants: List<MerchantData>): List<MerchantData> {
+        val kept = linkedMapOf<String, MerchantData>()
+        val droppedBySource = sortedMapOf<String, Int>()
+        merchants.forEach { merchant ->
+            val key = locationKey(merchant)
+            val existing = kept[key]
+            if (existing == null) {
+                kept[key] = merchant
+            } else {
+                kept[key] = absorbDuplicate(existing, merchant)
+                val source = merchant.source ?: "unknown"
+                droppedBySource[source] = (droppedBySource[source] ?: 0) + 1
+            }
+        }
+        if (droppedBySource.isNotEmpty()) {
+            logger.info("collapsed duplicate locations, dropped by source: {}", droppedBySource)
+        }
+        return kept.values.toList()
+    }
+
+    private fun locationKey(merchant: MerchantData): String {
+        val name = MerchantNameNormalizer.getNormalizedName(merchant.name) ?: ""
+        val lat = merchant.latitude?.let { "%.4f".format(Locale.US, it) } ?: "null"
+        val lon = merchant.longitude?.let { "%.4f".format(Locale.US, it) } ?: "null"
+        return "${merchant.merchantId}|$name|$lat|$lon|${merchant.type}"
+    }
+
+    private fun absorbDuplicate(kept: MerchantData, duplicate: MerchantData): MerchantData {
+        val savings = max(kept.savingsPercentage ?: 0, duplicate.savingsPercentage ?: 0)
+        val takeAddress = kept.address1.isNullOrBlank() && !duplicate.address1.isNullOrBlank()
+        return when {
+            takeAddress -> kept.copy(
+                savingsPercentage = savings,
+                address1 = duplicate.address1,
+                address2 = duplicate.address2,
+                address3 = duplicate.address3,
+                address4 = duplicate.address4,
+                city = duplicate.city?.takeUnless { it.isBlank() } ?: kept.city,
+                territory = duplicate.territory?.takeUnless { it.isBlank() } ?: kept.territory,
+                phone = kept.phone?.takeUnless { it.isBlank() } ?: duplicate.phone
+            )
+            savings != kept.savingsPercentage -> kept.copy(savingsPercentage = savings)
+            else -> kept
+        }
     }
 
     /**
