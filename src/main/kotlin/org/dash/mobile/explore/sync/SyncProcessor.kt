@@ -1,5 +1,6 @@
 package org.dash.mobile.explore.sync
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onCompletion
@@ -57,6 +58,19 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         )
         const val BUILD = 9
 
+        /**
+         * The versions to publish and the merged data each gets. When CardsRelay could not
+         * be read, versions that include it are left out, so their last published copy
+         * stays in place instead of losing every CardsRelay merchant.
+         */
+        internal fun <T> versionsToPublish(
+            cardsRelayAvailable: Boolean,
+            withoutCardsRelay: T,
+            withCardsRelay: T
+        ): Map<DatabaseVersion, T> = DATABASE_VERSIONS
+            .filter { cardsRelayAvailable || !it.includesCardsRelay }
+            .associateWith { if (it.includesCardsRelay) withCardsRelay else withoutCardsRelay }
+
         // Prevents two concurrent invocations in the same JVM (Cloud Function container)
         // from racing on /tmp files (e.g. SQLITE_READONLY_DBMOVED when one deletes
         // /tmp/explore.db while the other holds an open JDBC connection).
@@ -106,14 +120,24 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
 
             val locationsDbFile = createLocationsDB(workingDir)
-            val databases = importData(workingDir, locationsDbFile)
+            val mergedData = importData(locationsDbFile)
 
-            // Each version is compared and uploaded on its own, so a change that only
-            // affects CardsRelay updates v5 and leaves v4 alone.
+            // Each version is written, compared and uploaded on its own, so a change that
+            // only affects CardsRelay updates v5 and leaves v4 alone. On Cloud Functions /tmp
+            // is memory-backed, so each version's files are deleted before the next is written.
             var anyUploaded = false
-            databases.forEach { (version, dbFile) ->
-                if (publishDatabase(version, dbFile, workingDir, forceUpload)) {
+            mergedData.versions.forEach { (version, combined) ->
+                val dbFile = createEmptyDB(File(workingDir, "v${version.number}"))
+                logger.info("Writing v${version.number} database (CardsRelay included: ${version.includesCardsRelay})")
+                writeExploreDatabase(dbFile, mergedData.dcgData, combined, mergedData.atmData)
+
+                val dbZipFile = zipFileFor(version, workingDir)
+                if (publishDatabase(version, dbFile, dbZipFile, forceUpload)) {
                     anyUploaded = true
+                }
+                if (!offlineMode) {
+                    dbFile.delete()
+                    dbZipFile.delete()
                 }
             }
 
@@ -147,19 +171,12 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
     private suspend fun publishDatabase(
         version: DatabaseVersion,
         dbFile: File,
-        workingDir: File,
+        dbZipFile: File,
         forceUpload: Boolean
     ): Boolean {
         val label = "v${version.number}"
         val dbFileChecksum = calculateChecksum(dbFile)
         logger.debug("$label DB file checksum $dbFileChecksum")
-
-        val dbZipFileName = when (mode) {
-            OperationMode.PRODUCTION -> "${dbFile.nameWithoutExtension}-$label.zip"
-            OperationMode.TESTNET -> "${dbFile.nameWithoutExtension}-$label-testnet.zip"
-            OperationMode.DEVNET -> "${dbFile.nameWithoutExtension}-$label-devnet.zip"
-        }
-        val dbZipFile = File(workingDir, dbZipFileName)
 
         if (offlineMode) {
             // Offline mode: still produce the zip locally, just skip remote checksum and uploads
@@ -199,6 +216,19 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         return true
     }
 
+    /** The published zip for [version]; GCManager uploads it as the matching .db object. */
+    private fun zipFileFor(version: DatabaseVersion, workingDir: File): File {
+        val name = "explore-v${version.number}"
+        return File(
+            workingDir,
+            when (mode) {
+                OperationMode.PRODUCTION -> "$name.zip"
+                OperationMode.TESTNET -> "$name-testnet.zip"
+                OperationMode.DEVNET -> "$name-devnet.zip"
+            }
+        )
+    }
+
     @Throws(InterruptedException::class)
     private fun throwIfCanceled() {
         if (!offlineMode && gcManager.cancelRequested()) {
@@ -206,22 +236,48 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         }
     }
 
+    /** Everything the explore databases are written from, and which versions to publish. */
+    private class MergedData(
+        val dcgData: List<MerchantData>,
+        val atmData: List<AtmLocation>,
+        val versions: Map<DatabaseVersion, CombinedResult>
+    )
+
     /**
-     * Fetches every source once, merges them, and writes one explore database per entry
-     * in [DATABASE_VERSIONS], each in its own subdirectory of [workingDir] so every zip
-     * still holds a file named explore.db. Returns the database file for each version.
+     * Fetches every source once and merges them, writes the locations database, and
+     * returns the merged data for each version to publish. A version is written in its
+     * own subdirectory of the working directory so every zip still holds explore.db.
      */
     @Throws(SQLException::class)
-    private suspend fun importData(workingDir: File, locationsDbFile: File): Map<DatabaseVersion, File> {
+    private suspend fun importData(locationsDbFile: File): MergedData {
         val ctxDataSource = CTXSpendDataSource(slackMessenger, mode, debug)
         val ctxData = ctxDataSource.getDataList()
         val ctxReport = ctxDataSource.getReport()
         val piggyCardsDataSource = PiggyCardsDataSource(slackMessenger, mode, debug)
         val piggyCardsData = piggyCardsDataSource.getDataList()
         val piggyCardsReport = piggyCardsDataSource.getReport()
+        // CardsRelay feeds only v5, so a CardsRelay failure must not stop v4 being published.
         val cardsRelayDataSource = CardsRelayDataSource(slackMessenger, mode, debug)
-        val cardsRelayData = cardsRelayDataSource.getDataList()
-        val cardsRelayReport = cardsRelayDataSource.getReport()
+        val cardsRelayResult = try {
+            cardsRelayDataSource.getDataList()
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            logger.error("CardsRelay import failed: ${ex.message}", ex)
+            slackMessenger.postSlackMessage(
+                "⚠️ CardsRelay unavailable (${ex.message}): publishing only the versions without it;" +
+                    " the others keep their last published copy",
+                logger
+            )
+            null
+        }
+        val cardsRelayAvailable = cardsRelayResult != null
+        val cardsRelayData = cardsRelayResult.orEmpty()
+        val cardsRelayReport = if (cardsRelayAvailable) {
+            cardsRelayDataSource.getReport()
+        } else {
+            DataSourceReport(CardsRelayDataSource.SOURCE, 0, 0)
+        }
 
         // Generate HTML reports
         listOf(ctxDataSource, piggyCardsDataSource, cardsRelayDataSource).forEach { dataSource ->
@@ -261,13 +317,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val dcgData = DCGDataSource(mode != OperationMode.PRODUCTION, slackMessenger, debug).getDataList()
         val atmData = CoinAtmRadarDataSource(slackMessenger, debug).getDataList()
 
-        val databases = DATABASE_VERSIONS.associateWith { version ->
-            val combined = if (version.includesCardsRelay) withCardsRelay else withoutCardsRelay
-            val dbFile = createEmptyDB(File(workingDir, "v${version.number}"))
-            logger.info("Writing v${version.number} database (CardsRelay included: ${version.includesCardsRelay})")
-            writeExploreDatabase(dbFile, dcgData, combined, atmData)
-            dbFile
-        }
+        val versions = versionsToPublish(cardsRelayAvailable, withoutCardsRelay, withCardsRelay)
 
         // Compare to the previously created database
         val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
@@ -280,8 +330,10 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
                     MerchantNames("PiggyCards", piggyCardsDataSource.merchantList) {
                         MerchantNameNormalizer.normalizeName(it)
                     },
+                    // Without a catalogue this run, every CardsRelay merchant would look removed.
                     MerchantNames(CardsRelayDataSource.SOURCE, cardsRelayDataSource.merchantList) { it }
-                )
+                        .takeIf { cardsRelayAvailable }
+                ).filterNotNull()
                 currentMerchants.forEach { current ->
                     val previous = loadPreviousMerchantNames(previousDbConnection, current.source)
                     val (newMerchants, removedMerchants) =
@@ -322,7 +374,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
         }
         slackMessenger.postSlackMessage(report.toString(), logger)
-        return databases
+        return MergedData(dcgData, atmData, versions)
     }
 
     /** A source's current merchant names, and how to compare them with the previous run's. */

@@ -146,8 +146,12 @@ class CardsRelayDataSource(
         outcomes.clear()
         catalogue = entries
 
-        val disabled = sortedSetOf<String>()
-        // Entries that can be ordered, keyed by their normalized merchant name.
+        // Disabled merchant names by match key, so a merchant with any orderable product
+        // can be left out of the disabled list below.
+        val disabled = sortedMapOf<String, String>()
+        // Orderable entries, keyed the way the merger matches names (see
+        // MerchantNameNormalizer.matchKey). Grouping on anything finer would let two
+        // listings of one merchant through, and the merger would then keep the second.
         val orderable = arrayListOf<Pair<String, Endpoint.CatalogEntry>>()
         catalogue.forEach { entry ->
             val id = entry.id.orEmpty()
@@ -156,23 +160,26 @@ class CardsRelayDataSource(
                 outcomes[id] = "invalid"
                 return@forEach
             }
-            val name = MerchantNameNormalizer.normalizeName(rawName)
+            val key = MerchantNameNormalizer.matchKey(rawName)
             when {
                 !entry.currency.equals(USD, ignoreCase = true) -> outcomes[id] = "not USD"
                 !isAvailableInUS(entry) -> outcomes[id] = "not available in the US"
                 entry.enabled != true -> {
                     outcomes[id] = "disabled"
-                    disabled.add(name)
+                    disabled.putIfAbsent(key, MerchantNameNormalizer.normalizeName(rawName))
                 }
-                else -> orderable.add(name to entry)
+                else -> orderable.add(key to entry)
             }
         }
 
         val negativeDiscounts = arrayListOf<String>()
         val merchants = arrayListOf<MerchantData>()
         orderable.groupBy({ it.first }, { it.second })
-            .forEach { (name, products) ->
+            .forEach { (key, products) ->
                 val chosen = selectProduct(products)
+                // Grouped entries can differ in case or apostrophes; publish the chosen one's.
+                val name = MerchantNameNormalizer.normalizeName(chosen.name.orEmpty())
+                disabled.remove(key)
                 products.forEach {
                     outcomes[it.id.orEmpty()] = if (it === chosen) "published" else "collapsed into ${chosen.id}"
                 }
@@ -189,8 +196,6 @@ class CardsRelayDataSource(
                 merchants.add(merchantData)
             }
 
-        // A name can be both disabled for one product and published for another.
-        disabled.removeAll(merchantList)
         logger.info(
             "CardsRelay: ${merchantList.size} merchants published, ${disabled.size} disabled," +
                 " ${outcomes.values.count { it.startsWith("collapsed") }} products collapsed"
@@ -199,7 +204,7 @@ class CardsRelayDataSource(
             SOURCE,
             merchantList.size,
             merchantList.size,
-            disabledMerchants = disabled.toList(),
+            disabledMerchants = disabled.values.sorted(),
             negativeDiscounts = negativeDiscounts
         )
         return merchants
