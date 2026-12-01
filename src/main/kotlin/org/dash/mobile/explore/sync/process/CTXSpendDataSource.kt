@@ -8,6 +8,7 @@ import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -38,17 +39,20 @@ private const val HEADER_API_SECRET = "X-Api-Secret"
 private const val BASE_URL = "https://spend.ctx.com/"
 private const val STAGING_BASE_URL = "https://staging.spend.ctx.com/"
 
-// The dcg/locations endpoint returns every location in a single unpaginated
-// response. It took 10-13s through Nov 1, timed out against the old 30s limit in
-// production on 2026-11-14, and on 2026-11-18 ran 110s before answering. The limit
-// has to clear that by a wide margin; the function itself gets 3600s.
-private const val READ_TIMEOUT_SECONDS = 240L
+// Sized for a single /locations page, which runs about 3s for 5000 records. The
+// margin is wide because a stall should still end in a retry rather than a hang:
+// three attempts at this limit stay well inside the function's own 3600s budget.
+private const val READ_TIMEOUT_SECONDS = 120L
 private const val CONNECT_TIMEOUT_SECONDS = 20L
 private const val WRITE_TIMEOUT_SECONDS = 20L
 
 // Transient-failure retry policy for CTX API calls.
 private const val MAX_ATTEMPTS = 3
 private const val INITIAL_RETRY_DELAY_MS = 5_000L
+// Page size for /locations. CTX accepts at least 5000; that returns the full ~114k
+// locations in 23 pages of roughly 3s each, about 65s in total.
+private const val LOCATIONS_PAGE_SIZE = 5000
+
 private const val HTTP_TOO_MANY_REQUESTS = 429
 private const val HTTP_SERVER_ERROR = 500
 
@@ -87,11 +91,22 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
             @Query("page") page: Int = 1
         ): MerchantsResponse
 
-        @GET("dcg/locations")
-        suspend fun getAllMerchantLocations(
+        data class LocationsResponse(
+            @SerializedName("pagination") val pagination: Pagination,
+            @SerializedName("result") val result: JsonArray,
+        )
+
+        /**
+         * CTX's standard paginated locations endpoint, and our only source of locations.
+         * Its records are nested, so they go through [flattenLocation] before use.
+         */
+        @GET("locations")
+        suspend fun getLocationsPage(
             @Header(HEADER_API_KEY) apiKey: String,
             @Header(HEADER_API_SECRET) appKey: String,
-        ): JsonArray
+            @Query("perPage") perPage: Int = LOCATIONS_PAGE_SIZE,
+            @Query("page") page: Int = 1
+        ): LocationsResponse
     }
 
     private val apiService: Endpoint
@@ -130,12 +145,80 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     var invalid = 0
 
     /**
+     * Walks /locations page by page, flattening each record. Page failures are retried by
+     * [withRetry]; if a page still fails the exception propagates, because a short read
+     * here would silently drop locations from the published database.
+     */
+    private suspend fun fetchLocationsPaginated(apiKey: String, apiSecret: String): JsonArray {
+        val locations = JsonArray()
+        var page = 1
+        var pages = 1
+        var total = 0
+        while (page <= pages) {
+            val response = withRetry("CTXSpend /locations page $page") {
+                apiService.getLocationsPage(apiKey, apiSecret, LOCATIONS_PAGE_SIZE, page)
+            }
+            pages = response.pagination.pages
+            total = response.pagination.total
+            response.result.forEach { locations.add(flattenLocation(it.asJsonObject)) }
+            logger.info(
+                "CTXSpend /locations page $page/$pages (${response.result.size()})," +
+                    " ${locations.size()} of $total"
+            )
+            page++
+        }
+        if (locations.size() != total) {
+            logger.warn("CTXSpend /locations returned ${locations.size()} records, expected $total")
+        }
+        return locations
+    }
+
+    /**
+     * Maps a nested /locations record onto the flat shape the rest of this class works
+     * in, so convert(), isValidLocation() and getType() need no knowledge of the wire
+     * format.
+     *
+     * Note /locations carries no online-redemption marker, so no record produced here
+     * ever has address1 == "online". Every online entry is synthesized by
+     * [emitSyntheticOnlineLocations].
+     */
+    private fun flattenLocation(source: JsonObject): JsonObject {
+        val address = source.optObject("address")
+        val latLong = source.optObject("latLong")
+        return JsonObject().apply {
+            addProperty("id", source.optString("id"))
+            addProperty("merchantId", source.optString("merchantId"))
+            // externalStoreId is CTX's upstream reference and is absent on ~16% of
+            // records, so the location's own id is what we key on.
+            addProperty("sourceId", source.optString("id"))
+            addProperty("name", source.optString("cachedMerchantName"))
+            addProperty("address1", address.optString("line1"))
+            addProperty("address2", address.optString("line2"))
+            addProperty("city", address.optString("city"))
+            addProperty("territory", address.optString("state"))
+            addProperty("postalCode", address.optString("code"))
+            addProperty("phone", source.optString("phone"))
+            // CTX sends coordinates as strings; convertJsonData needs real numbers.
+            addProperty("latitude", latLong.optDouble("latitude"))
+            addProperty("longitude", latLong.optDouble("longitude"))
+        }
+    }
+
+    private fun JsonObject.optObject(key: String): JsonObject =
+        get(key)?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
+
+    private fun JsonObject.optString(key: String): String =
+        get(key)?.takeIf { it.isJsonPrimitive }?.asString ?: ""
+
+    private fun JsonObject.optDouble(key: String): Double =
+        get(key)?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull() ?: 0.0
+
+    /**
      * Runs [block], retrying transient failures with exponential backoff.
      *
      * Retried: [IOException] (socket timeouts, connection resets) and HTTP 429 or 5xx,
-     * which is what CTX returns when it is overloaded - on 2026-11-18 dcg/locations
-     * answered 503 after 110s. Not retried: 4xx, which means the request itself is
-     * wrong and would fail again identically.
+     * which is what CTX returns when it is overloaded. Not retried: 4xx, which means
+     * the request itself is wrong and would fail again identically.
      *
      * If every attempt fails the final exception propagates, so the sync fails loudly
      * rather than publishing a partial database.
@@ -216,9 +299,11 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
                         if (merchants.containsKey(merchantData["id"].asString)) {
                             logger.warn("merchant already exists")
                         }
-                        // if a merchant is disabled, then exclude it from the merchant list
-                        // CTX will exclude the locations from the locations API response
-                        val disabled = !merchantData["enabled"].asBoolean
+                        // Exclude merchants CTX does not have live for us. Their locations
+                        // are still present in the locations response, so dropping them from
+                        // this map is what keeps those locations out of the data (they fall
+                        // through to logMissingMerchant below).
+                        val disabled = !isLive(merchantData)
                         if (!disabled) {
                             merchants[merchantData["id"].asString] = merchantData.deepCopy()
                             merchantList.add(merchantData["name"].asString)
@@ -243,9 +328,7 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         merchantLocations.clear()
         // load locations
         var counter = 0
-        val locationResponse = withRetry("CTXSpend dcg/locations") {
-            apiService.getAllMerchantLocations(apiKey, apiSecret)
-        }
+        val locationResponse = fetchLocationsPaginated(apiKey, apiSecret)
         val invalidLocations = linkedMapOf<String, JsonObject>()
 
         if (!locationResponse.isJsonNull && !locationResponse.isEmpty) {
@@ -279,7 +362,9 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
                 } ?: logMissingMerchant(merchantId, merchants)
             }
         }
-        logger.info("CTXSpend $counter records (inactive $inactive, invalid (${ 
+        val synthesized = emitSyntheticOnlineLocations(merchants)
+        counter += synthesized
+        logger.info("CTXSpend $counter records ($synthesized synthetic online, inactive $inactive, invalid (${ 
             invalidLocations.map { 
                 it.value["merchantId"]
             }.joinToString(", ") 
@@ -359,6 +444,80 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         }
     }
 
+    /**
+     * CTX's "status" is the effective state: its own "enabled" flag AND the status of the
+     * link to our account, so a merchant can be enabled yet not actually available to us.
+     * Fall back to "enabled" if the field is ever absent.
+     */
+    private fun isLive(merchant: JsonObject): Boolean {
+        val status = merchant["status"]?.asString
+        return if (status != null) status == STATUS_ENABLED else merchant["enabled"]?.asBoolean ?: false
+    }
+
+    /**
+     * /locations carries no online-redemption records at all, so every one of them is
+     * synthesized here. Both CTX merchant types need one:
+     *
+     *  - "online" merchants redeem only online and have no storefronts, so without a
+     *    synthetic record they would not reach Explore at all.
+     *  - "any" merchants redeem both in-store and online, but CTX sends only their
+     *    storefronts, so they would reach Explore as physical pins only.
+     *
+     * The record mirrors the shape CTX used on its own online entries: the literal
+     * address "online", no coordinates, sourceId equal to the merchant id.
+     *
+     * The hasOnlineLocation check below is a guard for the day CTX starts sending these
+     * on /locations - theirs would then win and no duplicate would be added.
+     *
+     * [merchants] holds only the merchants that passed [isLive].
+     */
+    private suspend fun FlowCollector<MerchantData>.emitSyntheticOnlineLocations(
+        merchants: Map<String, JsonObject>
+    ): Int {
+        var synthesized = 0
+        for ((merchantId, merchant) in merchants) {
+            val merchantType = merchant["type"]?.asString
+            if (merchantType != ANY_TYPE && merchantType != ONLINE_TYPE) {
+                continue
+            }
+            // If CTX ever starts sending these, use theirs rather than adding a duplicate.
+            val hasOnlineLocation = merchantLocations[merchantId]?.any {
+                it["address1"]?.asString == ONLINE_ADDRESS
+            } ?: false
+            if (hasOnlineLocation) {
+                continue
+            }
+
+            val location = syntheticOnlineLocation(merchantId, merchant)
+            val merchantData = convert(merchant, location)
+            if (merchantData.name.isNullOrEmpty()) {
+                logger.warn("no name for merchant $merchantId, skipping its synthetic online record")
+                continue
+            }
+            merchantLocations.getOrPut(merchantId) { mutableListOf() }.add(location)
+            emit(merchantData)
+            synthesized++
+        }
+        logger.info("CTXSpend synthesized $synthesized online records")
+        return synthesized
+    }
+
+    /**
+     * Mirrors the shape of a CTX online location record so [convert] produces the same
+     * MerchantData it would for one CTX sent itself.
+     */
+    private fun syntheticOnlineLocation(merchantId: String, merchant: JsonObject) = JsonObject().apply {
+        addProperty("merchantId", merchantId)
+        addProperty("sourceId", merchantId)
+        addProperty("name", merchant["name"]?.asString ?: "")
+        addProperty("address1", ONLINE_ADDRESS)
+        addProperty("address2", "")
+        addProperty("city", "")
+        addProperty("phone", "")
+        addProperty("latitude", 0.0)
+        addProperty("longitude", 0.0)
+    }
+
     private fun isValidLocation(type: String?, location: JsonObject): Boolean {
         if (type == null) {
             return false
@@ -381,15 +540,16 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
         val merchantType = merchant["type"]?.asString
         val isPhysical = merchantType == "physical" || merchantType == "any"
-        // CTX uses "any" for merchants redeemable both online and in-store; treat it like "online"
-        // and let the location address decide whether it is physical
+        // CTX uses "any" for merchants redeemable both online and in-store
         val isOnline = merchantType == "online" || merchantType == "any"
         val locationAddress1 = location["address1"]?.asString
         return when {
-            // isPhysical && isOnline -> "both"
-            isPhysical -> "physical"
-            isOnline && locationAddress1 != "online" -> "physical"
-            isOnline -> "online"
+            // CTX marks an online-redemption record with the literal address "online";
+            // every other record is a storefront. This also classifies the online records
+            // we synthesize for "any" merchants, which CTX does not send (see
+            // emitSyntheticOnlineLocations).
+            isOnline && locationAddress1 == ONLINE_ADDRESS -> "online"
+            isPhysical || isOnline -> "physical"
             else -> {
                 logger.error("Merchant has invalid type:\n$merchant")
                 null
@@ -613,5 +773,17 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
     companion object {
         private val jsonGson = Gson()
+
+        /** The address CTX puts on a record that stands for online redemption. */
+        private const val ONLINE_ADDRESS = "online"
+
+        /** CTX's type for a merchant redeemable both in-store and online. */
+        private const val ANY_TYPE = "any"
+
+        /** CTX's type for a merchant redeemable only online; it has no storefronts. */
+        private const val ONLINE_TYPE = "online"
+
+        /** CTX's effective state: its own "enabled" flag AND the link to our account. */
+        private const val STATUS_ENABLED = "enabled"
     }
 }
