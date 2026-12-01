@@ -108,6 +108,26 @@ class CardsRelayDataSourceTest {
     }
 
     @Test
+    fun groupsNamesTheWayTheMergerMatchesThem() {
+        // The merger treats these pairs as one merchant (case, apostrophes, manual alias),
+        // so the data source must pick one product per pair, not publish both.
+        val merchants = dataSource.processCatalogue(
+            listOf(
+                entry("albertsons-good", "Albertson's", savings = 300),
+                entry("albertsons-bad", "ALBERTSONS", savings = -300),
+                entry("dominos-pizza", "Domino's Pizza", savings = 100),
+                entry("dominos", "Domino's", savings = 250),
+                entry("disabled-dominos", "Dominos", enabled = false)
+            )
+        )
+
+        assertEquals(listOf("albertsons-good", "dominos"), merchants.mapNotNull { it.merchantId }.sorted())
+        assertEquals("Albertson's", merchants.single { it.merchantId == "albertsons-good" }.name)
+        // A merchant with an orderable product is not reported as disabled.
+        assertTrue(dataSource.getReport().disabledMerchants.isEmpty())
+    }
+
+    @Test
     fun productionHasNoCardsRelaySourceYet() = runBlocking {
         val production = CardsRelayDataSource(SlackMessenger(), OperationMode.PRODUCTION, false)
 
