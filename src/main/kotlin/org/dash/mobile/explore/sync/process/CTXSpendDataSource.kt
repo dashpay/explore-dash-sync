@@ -39,9 +39,10 @@ private const val HEADER_API_SECRET = "X-Api-Secret"
 private const val BASE_URL = "https://spend.ctx.com/"
 private const val STAGING_BASE_URL = "https://staging.spend.ctx.com/"
 
-// Sized for a single /locations page, which runs about 3s for 5000 records. The
-// margin is wide because a stall should still end in a retry rather than a hang:
-// three attempts at this limit stay well inside the function's own 3600s budget.
+// Sized for a single /locations request. The largest, one merchant's ~23k locations,
+// runs about 6s. The margin is wide because a stall should still end in a retry rather
+// than a hang: three attempts at this limit stay well inside the function's own 3600s
+// budget.
 private const val READ_TIMEOUT_SECONDS = 120L
 private const val CONNECT_TIMEOUT_SECONDS = 20L
 private const val WRITE_TIMEOUT_SECONDS = 20L
@@ -49,9 +50,10 @@ private const val WRITE_TIMEOUT_SECONDS = 20L
 // Transient-failure retry policy for CTX API calls.
 private const val MAX_ATTEMPTS = 3
 private const val INITIAL_RETRY_DELAY_MS = 5_000L
-// Page size for /locations. CTX accepts at least 5000; that returns the full ~114k
-// locations in 23 pages of roughly 3s each, about 65s in total.
-private const val LOCATIONS_PAGE_SIZE = 5000
+// The largest page /locations returns: CTX answers a larger perPage with 100,000. One
+// merchant's locations always fit in one page of this size, so no request needs an
+// offset (see fetchLocationsByMerchant).
+private const val LOCATIONS_PAGE_SIZE = 100_000
 
 private const val HTTP_TOO_MANY_REQUESTS = 429
 private const val HTTP_SERVER_ERROR = 500
@@ -99,13 +101,18 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         /**
          * CTX's standard paginated locations endpoint, and our only source of locations.
          * Its records are nested, so they go through [flattenLocation] before use.
+         *
+         * [merchant] narrows the result to merchants whose name matches, ignoring case.
+         * It is a name match, not an id match, so a result can hold other merchants'
+         * locations too.
          */
         @GET("locations")
         suspend fun getLocationsPage(
             @Header(HEADER_API_KEY) apiKey: String,
             @Header(HEADER_API_SECRET) appKey: String,
             @Query("perPage") perPage: Int = LOCATIONS_PAGE_SIZE,
-            @Query("page") page: Int = 1
+            @Query("page") page: Int = 1,
+            @Query("merchant") merchant: String? = null
         ): LocationsResponse
     }
 
@@ -145,33 +152,82 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     var invalid = 0
 
     /**
-     * Walks /locations page by page, flattening each record. Page failures are retried by
-     * [withRetry]; if a page still fails the exception propagates, because a short read
-     * here would silently drop locations from the published database.
+     * Fetches the locations of every merchant in [merchants], one /locations request per
+     * merchant, and flattens each record.
+     *
+     * /locations pages by offset over an order that is not stable. On 1 Dec 2026 its
+     * 5000-record pages 7 to 19 returned largely the same records, so walking every page
+     * kept 72,734 distinct locations of 113,711 while still counting 113,711 records.
+     * Filtering by merchant keeps each request inside a single page, so there is no
+     * offset for the order to shift under.
+     *
+     * The filter matches names, so a response can hold other merchants' locations:
+     * only records whose merchantId is the requested merchant's are kept, and each
+     * location id once. [merchants] should hold every merchant, live or not, so the
+     * result can be checked against the unfiltered /locations total.
+     *
+     * Failures are retried by [withRetry]; if a request still fails the exception
+     * propagates, because a short read here would silently drop locations from the
+     * published database.
      */
-    private suspend fun fetchLocationsPaginated(apiKey: String, apiSecret: String): JsonArray {
+    private suspend fun fetchLocationsByMerchant(
+        apiKey: String,
+        apiSecret: String,
+        merchants: Map<String, JsonObject>
+    ): JsonArray {
+        val total = withRetry("CTXSpend /locations total") {
+            apiService.getLocationsPage(apiKey, apiSecret, 1, 1)
+        }.pagination.total
+
         val locations = JsonArray()
-        var page = 1
-        var pages = 1
-        var total = 0
-        while (page <= pages) {
-            val response = withRetry("CTXSpend /locations page $page") {
-                apiService.getLocationsPage(apiKey, apiSecret, LOCATIONS_PAGE_SIZE, page)
+        val seenIds = hashSetOf<String>()
+        merchants.forEach { (merchantId, merchant) ->
+            val name = merchant.optString("name")
+            if (name.isBlank()) {
+                logger.warn("CTXSpend merchant $merchantId has no name, so its locations cannot be fetched")
+                return@forEach
             }
-            pages = response.pagination.pages
-            total = response.pagination.total
-            response.result.forEach { locations.add(flattenLocation(it.asJsonObject)) }
-            logger.info(
-                "CTXSpend /locations page $page/$pages (${response.result.size()})," +
-                    " ${locations.size()} of $total"
-            )
-            page++
+            val response = withRetry("CTXSpend /locations for $name") {
+                apiService.getLocationsPage(apiKey, apiSecret, LOCATIONS_PAGE_SIZE, 1, name)
+            }
+            // A second page would bring back the unstable offset this method avoids.
+            check(response.pagination.pages <= 1) {
+                "CTXSpend /locations for $name has ${response.pagination.total} records," +
+                    " more than one page of $LOCATIONS_PAGE_SIZE"
+            }
+            val kept = keepMerchantLocations(merchantId, response.result, seenIds)
+            kept.forEach { locations.add(flattenLocation(it)) }
+            if (kept.isNotEmpty()) {
+                logger.info("CTXSpend /locations $name: ${kept.size}")
+            }
         }
-        if (locations.size() != total) {
-            logger.warn("CTXSpend /locations returned ${locations.size()} records, expected $total")
+
+        if (locations.size() == total) {
+            logger.info("CTXSpend /locations: ${locations.size()} locations across ${merchants.size} merchants")
+        } else {
+            // Locations of a merchant missing from /merchants, or one renamed since its
+            // locations were stored, are not found by name.
+            logger.warn(
+                "CTXSpend /locations: ${locations.size()} locations across ${merchants.size} merchants," +
+                    " but /locations reports $total"
+            )
         }
         return locations
     }
+
+    /**
+     * The records in one merchant's /locations response that belong to [merchantId] and
+     * whose id is not in [seenIds] yet. Adds the kept ids to [seenIds].
+     */
+    internal fun keepMerchantLocations(
+        merchantId: String,
+        records: JsonArray,
+        seenIds: MutableSet<String>
+    ): List<JsonObject> = records
+        .filter { it.isJsonObject }
+        .map { it.asJsonObject }
+        .filter { it.optString("merchantId") == merchantId }
+        .filter { seenIds.add(it.optString("id")) }
 
     /**
      * Maps a nested /locations record onto the flat shape the rest of this class works
@@ -328,7 +384,9 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         merchantLocations.clear()
         // load locations
         var counter = 0
-        val locationResponse = fetchLocationsPaginated(apiKey, apiSecret)
+        // Disabled merchants are asked for too, so the count can be checked against the
+        // /locations total; their locations are dropped below as before.
+        val locationResponse = fetchLocationsByMerchant(apiKey, apiSecret, merchants + disabledMerchants)
         val invalidLocations = linkedMapOf<String, JsonObject>()
 
         if (!locationResponse.isJsonNull && !locationResponse.isEmpty) {
