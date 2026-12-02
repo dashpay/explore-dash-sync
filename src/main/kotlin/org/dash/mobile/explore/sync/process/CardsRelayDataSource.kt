@@ -217,17 +217,38 @@ class CardsRelayDataSource(
 
     /**
      * Picks the one product of a merchant that the explore database will point at.
-     * CardsRelay marks the fixed listing of a card sold both ways as preferred; for
-     * merchants with several unrelated products, the best saving wins, so the discount
-     * the wallet advertises is one it can actually sell. The id breaks ties so the
-     * choice is stable from one sync to the next.
+     *
+     * A card sold both ways has a `{productId}-fixed` and a `{productId}-range` listing.
+     * As agreed with CardsRelay (26 Nov 2026), the faster delivery wins, then range;
+     * `preferred` is only a label and is not used. Among unrelated products of one
+     * merchant, the best saving wins, so the discount the wallet advertises is one it
+     * can actually sell. The id breaks ties so the choice is stable from one sync to
+     * the next.
      */
     private fun selectProduct(products: List<Endpoint.CatalogEntry>): Endpoint.CatalogEntry {
-        return products.sortedWith(
-            compareByDescending<Endpoint.CatalogEntry> { it.preferred == true }
-                .thenByDescending { it.savingsPercentage ?: Int.MIN_VALUE }
+        val oneListingPerCard = products.groupBy { productId(it) }.values.map { listings ->
+            listings.sortedWith(
+                compareBy<Endpoint.CatalogEntry> { deliveryMinutes(it) }
+                    .thenBy { if (it.mode.equals(RANGE, ignoreCase = true)) 0 else 1 }
+                    .thenBy { it.id }
+            ).first()
+        }
+        return oneListingPerCard.sortedWith(
+            compareByDescending<Endpoint.CatalogEntry> { it.savingsPercentage ?: Int.MIN_VALUE }
                 .thenBy { it.id }
         ).first()
+    }
+
+    private fun productId(entry: Endpoint.CatalogEntry): String =
+        entry.id.orEmpty().removeSuffix("-$FIXED").removeSuffix("-$RANGE")
+
+    /** Minutes until the card is issued: instant is 0, and an unknown delay sorts last. */
+    private fun deliveryMinutes(entry: Endpoint.CatalogEntry): Int {
+        val delivery = entry.delivery ?: return Int.MAX_VALUE
+        return when {
+            delivery.type.equals(INSTANT, ignoreCase = true) -> 0
+            else -> delivery.minutes ?: Int.MAX_VALUE
+        }
     }
 
     private fun convert(name: String, entry: Endpoint.CatalogEntry): MerchantData {
@@ -345,6 +366,8 @@ $rows
         private const val ONLINE_ADDRESS = "online"
         private const val ONLINE_TYPE = "online"
         private const val RANGE = "range"
+        private const val FIXED = "fixed"
+        private const val INSTANT = "instant"
 
         /** The database's name for a range card, shared with CTX and PiggyCards. */
         private const val MIN_MAX = "min-max"

@@ -20,7 +20,8 @@ class CardsRelayDataSourceTest {
         savings: Int = 70,
         countries: List<String> = listOf("US"),
         currency: String = "USD",
-        redeemType: String? = "number"
+        redeemType: String? = "number",
+        delivery: CardsRelayDataSource.Endpoint.Delivery? = CardsRelayDataSource.Endpoint.Delivery("instant", null)
     ) = CatalogEntry(
         id = id,
         name = name,
@@ -37,7 +38,7 @@ class CardsRelayDataSourceTest {
         redeemType = redeemType,
         denominationsType = mode,
         savingsPercentage = savings,
-        delivery = null
+        delivery = delivery
     )
 
     // Shapes taken from the staging catalogue: a card sold both ways, a merchant with
@@ -73,11 +74,34 @@ class CardsRelayDataSourceTest {
     }
 
     @Test
-    fun keepsThePreferredListingOfACardSoldBothWays() {
+    fun keepsTheRangeListingOfACardSoldBothWaysWhenDeliveryIsEqual() {
+        // CardsRelay marks the fixed listing preferred; the agreed rule ignores that.
         val dual = dataSource.processCatalogue(catalogue).single { it.name == "Mock Dual" }
 
-        assertEquals("dual-fixed", dual.merchantId)
-        assertEquals("fixed", dual.denominationsType)
+        assertEquals("dual-range", dual.merchantId)
+        assertEquals("min-max", dual.denominationsType)
+    }
+
+    @Test
+    fun keepsTheFasterListingOfACardSoldBothWays() {
+        val delayed = CardsRelayDataSource.Endpoint.Delivery("delayed", 1)
+        val merchants = dataSource.processCatalogue(
+            listOf(
+                // Range is delayed, so the instant fixed listing wins despite a worse saving.
+                entry("slow-range", "Mock Slow", mode = "range", delivery = delayed, savings = 500),
+                entry("slow-fixed", "Mock Slow", savings = 100),
+                // Both delayed: the shorter delay wins before range does.
+                entry("late-range", "Mock Late", mode = "range", delivery = CardsRelayDataSource.Endpoint.Delivery("delayed", 30)),
+                entry("late-fixed", "Mock Late", delivery = delayed),
+                // No delivery information sorts last.
+                entry("unknown-range", "Mock Unknown", mode = "range", delivery = null),
+                entry("unknown-fixed", "Mock Unknown", delivery = delayed)
+            )
+        ).associate { it.name to it.merchantId }
+
+        assertEquals("slow-fixed", merchants["Mock Slow"])
+        assertEquals("late-fixed", merchants["Mock Late"])
+        assertEquals("unknown-fixed", merchants["Mock Unknown"])
     }
 
     @Test
