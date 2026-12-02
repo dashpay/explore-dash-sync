@@ -61,6 +61,12 @@ object MerchantNameNormalizer {
 
     fun normalizeName(name: String) = replaceHtmlEscapeSequences(removeSuffix(name))
 
+    /**
+     * The key two names share when [getNormalizedName] treats them as one merchant:
+     * case, apostrophes and the manual aliases are ignored.
+     */
+    fun matchKey(name: String) = getKey(normalizeName(name))
+
     fun replaceHtmlEscapeSequences(name: String): String {
         return name.replace("&amp;", "&")
     }

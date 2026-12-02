@@ -1,0 +1,375 @@
+package org.dash.mobile.explore.sync.process
+
+import com.google.gson.annotations.SerializedName
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import okhttp3.OkHttpClient
+import okhttp3.logging.HttpLoggingInterceptor
+import org.dash.mobile.explore.sync.DataSourceReport
+import org.dash.mobile.explore.sync.OperationMode
+import org.dash.mobile.explore.sync.notice
+import org.dash.mobile.explore.sync.process.data.MerchantData
+import org.dash.mobile.explore.sync.slack.SlackMessenger
+import org.slf4j.LoggerFactory
+import retrofit2.Retrofit
+import retrofit2.converter.gson.GsonConverterFactory
+import retrofit2.http.GET
+import retrofit2.http.Header
+import java.io.File
+import java.io.IOException
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+
+// CardsRelay v1 runs on Dash testnet only. There is no production API yet, so
+// PRODUCTION syncs skip this source until CardsRelay gives us a production URL.
+private const val TESTNET_BASE_URL = "https://api-staging1.cardsrelay.com/"
+
+// Every CardsRelay request must name its client. The catalogue can differ per client
+// (the response carries Vary: X-Client-Id), and one explore database serves both
+// wallets, so this should become a server-side id once CardsRelay issues one.
+private const val HEADER_CLIENT_ID = "X-Client-Id"
+private const val CLIENT_ID = "dcg_android"
+
+private const val CONNECT_TIMEOUT_SECONDS = 20L
+private const val WRITE_TIMEOUT_SECONDS = 20L
+private const val READ_TIMEOUT_SECONDS = 60L
+
+/**
+ * Import gift card merchants from the CardsRelay catalogue.
+ *
+ * CardsRelay has no locations endpoint, so every merchant becomes a single online
+ * record, the same shape CTX and PiggyCards use for online redemption.
+ *
+ * The catalogue lists one entry per card product, and a merchant can have several:
+ * a fixed and a range listing of the same card, or many fixed products under one name.
+ * The explore database holds one provider row per merchant, so [selectProduct] keeps
+ * one product per merchant name.
+ */
+class CardsRelayDataSource(
+    slackMessenger: SlackMessenger,
+    private val operationMode: OperationMode,
+    debugMode: Boolean
+) : DataSource<MerchantData>(slackMessenger, debugMode) {
+    override val logger = LoggerFactory.getLogger(CardsRelayDataSource::class.java)!!
+
+    /** Names of the merchants this run published, for the new/removed merchant report. */
+    val merchantList = hashSetOf<String>()
+    private var dataSourceReport: DataSourceReport? = null
+
+    private val baseUrl: String? = when (operationMode) {
+        OperationMode.PRODUCTION -> null
+        OperationMode.TESTNET, OperationMode.DEVNET -> TESTNET_BASE_URL
+    }
+
+    // Kept for the HTML report: every catalogue entry and what this run did with it.
+    private var catalogue = listOf<Endpoint.CatalogEntry>()
+    private val outcomes = linkedMapOf<String, String>() // entry id -> outcome
+
+    interface Endpoint {
+        data class Delivery(
+            val type: String?,
+            val minutes: Int?
+        )
+
+        /** One card product. Every field is nullable: Gson does not honour Kotlin nullability. */
+        data class CatalogEntry(
+            val id: String?,
+            val name: String?,
+            val displayName: String?,
+            val mode: String?,
+            val preferred: Boolean?,
+            @SerializedName("merchantId") val cardsRelayMerchantId: String?,
+            val logoUrl: String?,
+            val website: String?,
+            val countries: List<String>?,
+            val currency: String?,
+            val channel: String?,
+            val enabled: Boolean?,
+            val redeemType: String?,
+            val denominationsType: String?,
+            val savingsPercentage: Int?,
+            val delivery: Delivery?
+        )
+
+        @GET("catalog")
+        suspend fun getCatalog(@Header(HEADER_CLIENT_ID) clientId: String): List<CatalogEntry>
+    }
+
+    private val apiService: Endpoint? = baseUrl?.let { url ->
+        val okHttpClient = OkHttpClient.Builder()
+            .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .also { client ->
+                val logging = HttpLoggingInterceptor { message -> println(message) }
+                // BODY would print the whole ~470 KB catalogue; headers are enough here.
+                logging.level = HttpLoggingInterceptor.Level.HEADERS
+                client.addInterceptor(logging)
+            }
+            .build()
+
+        Retrofit.Builder()
+            .baseUrl(url)
+            .addConverterFactory(GsonConverterFactory.create())
+            .client(okHttpClient)
+            .build()
+            .create(Endpoint::class.java)
+    }
+
+    override fun getRawData(): Flow<MerchantData> = flow {
+        merchantList.clear()
+        outcomes.clear()
+
+        if (apiService == null) {
+            logger.notice("CardsRelay has no $operationMode API yet - skipping")
+            catalogue = listOf()
+            dataSourceReport = DataSourceReport(SOURCE, 0, 0)
+            return@flow
+        }
+
+        logger.notice("Importing data from CardsRelay ($baseUrl)")
+        // 503 means the catalogue has not loaded yet; withRetry waits and asks again.
+        val entries = withRetry("CardsRelay /catalog") { apiService.getCatalog(CLIENT_ID) }
+        logger.info("CardsRelay catalogue entries: ${entries.size}")
+        processCatalogue(entries).forEach { emit(it) }
+    }
+
+    /**
+     * Turns catalogue entries into one online merchant record per merchant name, and
+     * records the report and per-entry outcomes. Separate from [getRawData] so it can be
+     * tested without the network.
+     */
+    internal fun processCatalogue(entries: List<Endpoint.CatalogEntry>): List<MerchantData> {
+        merchantList.clear()
+        outcomes.clear()
+        catalogue = entries
+
+        // Disabled merchant names by match key, so a merchant with any orderable product
+        // can be left out of the disabled list below.
+        val disabled = sortedMapOf<String, String>()
+        // Orderable entries, keyed the way the merger matches names (see
+        // MerchantNameNormalizer.matchKey). Grouping on anything finer would let two
+        // listings of one merchant through, and the merger would then keep the second.
+        val orderable = arrayListOf<Pair<String, Endpoint.CatalogEntry>>()
+        catalogue.forEach { entry ->
+            val id = entry.id.orEmpty()
+            val rawName = entry.name
+            if (id.isEmpty() || rawName.isNullOrBlank()) {
+                outcomes[id] = "invalid"
+                return@forEach
+            }
+            val key = MerchantNameNormalizer.matchKey(rawName)
+            when {
+                !entry.currency.equals(USD, ignoreCase = true) -> outcomes[id] = "not USD"
+                !isAvailableInUS(entry) -> outcomes[id] = "not available in the US"
+                entry.enabled != true -> {
+                    outcomes[id] = "disabled"
+                    disabled.putIfAbsent(key, MerchantNameNormalizer.normalizeName(rawName))
+                }
+                else -> orderable.add(key to entry)
+            }
+        }
+
+        val negativeDiscounts = arrayListOf<String>()
+        val merchants = arrayListOf<MerchantData>()
+        orderable.groupBy({ it.first }, { it.second })
+            .forEach { (key, products) ->
+                val chosen = selectProduct(products)
+                // Grouped entries can differ in case or apostrophes; publish the chosen one's.
+                val name = MerchantNameNormalizer.normalizeName(chosen.name.orEmpty())
+                disabled.remove(key)
+                products.forEach {
+                    outcomes[it.id.orEmpty()] = if (it === chosen) "published" else "collapsed into ${chosen.id}"
+                }
+                if (products.size > 1) {
+                    logger.info(
+                        "CardsRelay $name: ${products.size} products, publishing ${chosen.id} (${chosen.mode})"
+                    )
+                }
+                val merchantData = convert(name, chosen)
+                if ((merchantData.savingsPercentage ?: 0) < 0) {
+                    negativeDiscounts.add(name)
+                }
+                merchantList.add(name)
+                merchants.add(merchantData)
+            }
+
+        logger.info(
+            "CardsRelay: ${merchantList.size} merchants published, ${disabled.size} disabled," +
+                " ${outcomes.values.count { it.startsWith("collapsed") }} products collapsed"
+        )
+        dataSourceReport = DataSourceReport(
+            SOURCE,
+            merchantList.size,
+            merchantList.size,
+            disabledMerchants = disabled.values.sorted(),
+            negativeDiscounts = negativeDiscounts
+        )
+        return merchants
+    }
+
+    private fun isAvailableInUS(entry: Endpoint.CatalogEntry): Boolean {
+        val countries = entry.countries ?: return false
+        return countries.any { it.equals("US", ignoreCase = true) || it.equals("GLOBAL", ignoreCase = true) }
+    }
+
+    /**
+     * Picks the one product of a merchant that the explore database will point at.
+     *
+     * A card sold both ways has a `{productId}-fixed` and a `{productId}-range` listing.
+     * As agreed with CardsRelay (26 Nov 2026), the faster delivery wins, then range;
+     * `preferred` is only a label and is not used. Among unrelated products of one
+     * merchant, the best saving wins, so the discount the wallet advertises is one it
+     * can actually sell. The id breaks ties so the choice is stable from one sync to
+     * the next.
+     */
+    private fun selectProduct(products: List<Endpoint.CatalogEntry>): Endpoint.CatalogEntry {
+        val oneListingPerCard = products.groupBy { productId(it) }.values.map { listings ->
+            listings.sortedWith(
+                compareBy<Endpoint.CatalogEntry> { deliveryMinutes(it) }
+                    .thenBy { if (it.mode.equals(RANGE, ignoreCase = true)) 0 else 1 }
+                    .thenBy { it.id }
+            ).first()
+        }
+        return oneListingPerCard.sortedWith(
+            compareByDescending<Endpoint.CatalogEntry> { it.savingsPercentage ?: Int.MIN_VALUE }
+                .thenBy { it.id }
+        ).first()
+    }
+
+    private fun productId(entry: Endpoint.CatalogEntry): String =
+        entry.id.orEmpty().removeSuffix("-$FIXED").removeSuffix("-$RANGE")
+
+    /** Minutes until the card is issued: instant is 0, and an unknown delay sorts last. */
+    private fun deliveryMinutes(entry: Endpoint.CatalogEntry): Int {
+        val delivery = entry.delivery ?: return Int.MAX_VALUE
+        return when {
+            delivery.type.equals(INSTANT, ignoreCase = true) -> 0
+            else -> delivery.minutes ?: Int.MAX_VALUE
+        }
+    }
+
+    private fun convert(name: String, entry: Endpoint.CatalogEntry): MerchantData {
+        return MerchantData().apply {
+            deeplink = null
+            paymentMethod = "gift card"
+            // The merger copies this field into gift_card_providers.sourceId, which is
+            // the id the wallet orders with, so it must be the product id, not
+            // CardsRelay's merchant UUID.
+            merchantId = entry.id
+            active = true
+            this.name = name
+            address1 = ONLINE_ADDRESS
+            address2 = null
+            address3 = null
+            latitude = null
+            longitude = null
+            website = entry.website
+            phone = null
+            territory = ""
+            city = null
+            source = SOURCE
+            sourceId = entry.id
+            logoLocation = entry.logoUrl
+            coverImage = null
+            type = ONLINE_TYPE
+            redeemType = entry.redeemType
+            // Already signed basis points net of fees, the unit the database uses.
+            savingsPercentage = entry.savingsPercentage ?: 0
+            denominationsType = when (entry.denominationsType) {
+                RANGE -> MIN_MAX
+                else -> entry.denominationsType
+            }
+        }
+    }
+
+    fun getReport(): DataSourceReport {
+        return dataSourceReport ?: throw IllegalStateException("Report not yet generated. Call getRawData() first.")
+    }
+
+    override fun generateHtmlFile(): String? {
+        if (catalogue.isEmpty()) {
+            logger.warn("No CardsRelay catalogue available for HTML generation")
+            return null
+        }
+
+        val currentDate = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        val filename = "cardsrelay-$operationMode-$currentDate.html"
+        logger.info("Generating HTML file: $filename")
+
+        return try {
+            File(filename).writeText(htmlContent(currentDate))
+            filename
+        } catch (ex: IOException) {
+            logger.error("Failed to write HTML file: ${ex.message}", ex)
+            null
+        }
+    }
+
+    private fun htmlContent(currentDate: String): String {
+        val rows = catalogue.sortedWith(compareBy({ it.name }, { it.id })).joinToString("\n") { entry ->
+            val cells = listOf(
+                entry.name,
+                entry.displayName,
+                entry.id,
+                entry.mode,
+                entry.preferred?.toString(),
+                entry.enabled?.toString(),
+                entry.redeemType,
+                entry.savingsPercentage?.let { String.format(Locale.US, "%.2f%%", it / 100.0) },
+                entry.countries?.joinToString(", "),
+                outcomes[entry.id] ?: ""
+            )
+            "<tr>" + cells.joinToString("") { "<td>${escapeHtml(it ?: "")}</td>" } + "</tr>"
+        }
+        val published = outcomes.values.count { it == "published" }
+        return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CardsRelay $operationMode - $currentDate</title>
+<style>
+body { font-family: -apple-system, 'Segoe UI', sans-serif; margin: 16px; color: #222; }
+table { border-collapse: collapse; font-size: 13px; width: 100%; }
+th, td { border-bottom: 1px solid #ddd; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f4f4f4; position: sticky; top: 0; }
+</style>
+</head>
+<body>
+<h1>CardsRelay $operationMode - $currentDate</h1>
+<p>${catalogue.size} catalogue entries, $published published.</p>
+<table>
+<thead><tr><th>Name</th><th>Display name</th><th>Id</th><th>Mode</th><th>Preferred</th><th>Enabled</th><th>Redeem type</th><th>Savings</th><th>Countries</th><th>Outcome</th></tr></thead>
+<tbody>
+$rows
+</tbody>
+</table>
+</body>
+</html>
+"""
+    }
+
+    private fun escapeHtml(value: String) = value
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+
+    companion object {
+        /** The provider name written to the database; the wallet matches on it. */
+        const val SOURCE = "CardsRelay"
+
+        private const val USD = "USD"
+        private const val ONLINE_ADDRESS = "online"
+        private const val ONLINE_TYPE = "online"
+        private const val RANGE = "range"
+        private const val FIXED = "fixed"
+        private const val INSTANT = "instant"
+
+        /** The database's name for a range card, shared with CTX and PiggyCards. */
+        private const val MIN_MAX = "min-max"
+    }
+}

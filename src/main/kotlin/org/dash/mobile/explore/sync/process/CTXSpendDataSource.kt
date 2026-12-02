@@ -6,7 +6,6 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.google.gson.annotations.SerializedName
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.flow
@@ -47,16 +46,10 @@ private const val READ_TIMEOUT_SECONDS = 120L
 private const val CONNECT_TIMEOUT_SECONDS = 20L
 private const val WRITE_TIMEOUT_SECONDS = 20L
 
-// Transient-failure retry policy for CTX API calls.
-private const val MAX_ATTEMPTS = 3
-private const val INITIAL_RETRY_DELAY_MS = 5_000L
 // The largest page /locations returns: CTX answers a larger perPage with 100,000. One
 // merchant's locations always fit in one page of this size, so no request needs an
 // offset (see fetchLocationsByMerchant).
 private const val LOCATIONS_PAGE_SIZE = 100_000
-
-private const val HTTP_TOO_MANY_REQUESTS = 429
-private const val HTTP_SERVER_ERROR = 500
 
 /**
  * Import data from CTXSpend API
@@ -268,49 +261,6 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
     private fun JsonObject.optDouble(key: String): Double =
         get(key)?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull() ?: 0.0
-
-    /**
-     * Runs [block], retrying transient failures with exponential backoff.
-     *
-     * Retried: [IOException] (socket timeouts, connection resets) and HTTP 429 or 5xx,
-     * which is what CTX returns when it is overloaded. Not retried: 4xx, which means
-     * the request itself is wrong and would fail again identically.
-     *
-     * If every attempt fails the final exception propagates, so the sync fails loudly
-     * rather than publishing a partial database.
-     */
-    private suspend fun <T> withRetry(
-        description: String,
-        attempts: Int = MAX_ATTEMPTS,
-        initialDelayMillis: Long = INITIAL_RETRY_DELAY_MS,
-        block: suspend () -> T
-    ): T {
-        var delayMillis = initialDelayMillis
-        repeat(attempts - 1) { attempt ->
-            try {
-                return block()
-            } catch (ex: Exception) {
-                // Also rethrows CancellationException, which must never be swallowed.
-                if (!isRetryable(ex)) {
-                    throw ex
-                }
-                logger.warn(
-                    "$description failed (attempt ${attempt + 1} of $attempts): ${ex.message}" +
-                        " - retrying in ${delayMillis}ms"
-                )
-                delay(delayMillis)
-                delayMillis *= 2
-            }
-        }
-        return block()
-    }
-
-    /** Network faults, rate limiting and server errors are worth another attempt; 4xx is not. */
-    private fun isRetryable(ex: Exception) = when (ex) {
-        is IOException -> true
-        is HttpException -> ex.code() == HTTP_TOO_MANY_REQUESTS || ex.code() >= HTTP_SERVER_ERROR
-        else -> false
-    }
 
     override fun getRawData(): Flow<MerchantData> = flow {
         val properties = getProperties()
