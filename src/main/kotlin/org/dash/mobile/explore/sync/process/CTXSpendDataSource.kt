@@ -170,7 +170,29 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         if (locations.size() != total) {
             logger.warn("CTXSpend /locations returned ${locations.size()} records, expected $total")
         }
+        verifyLocations(locations, total)
         return locations
+    }
+
+    /**
+     * Fails the CTX source if /locations looks broken upstream (overlapping pages, or the
+     * same coordinates copied under many merchants); see [CTXLocationSanityCheck]. The
+     * exception aborts the sync before anything is uploaded, and SyncProcessor posts its
+     * message to Slack as "Sync failed".
+     */
+    private fun verifyLocations(locations: JsonArray, total: Int) {
+        val result = CTXLocationSanityCheck.check(locations, total)
+        if (result.passed) {
+            logger.info("CTXSpend /locations sanity check passed: ${result.summary()}")
+            if (result.repeatedIdCount > 0) {
+                logger.warn("CTXSpend /locations repeated ids within tolerance: ${result.formatSample()}")
+            }
+        } else {
+            val message = "CTXSpend /locations failed sanity check: ${result.failures.joinToString("; ")}" +
+                " [${result.summary()}]"
+            logger.error(message)
+            throw IllegalStateException(message)
+        }
     }
 
     /**
