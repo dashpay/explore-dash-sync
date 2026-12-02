@@ -359,12 +359,14 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         // Process locations database
         val locationsDbConnection = DriverManager.getConnection("jdbc:sqlite:${locationsDbFile.path}")
         try {
-            createLocationsTable(locationsDbConnection, "from_providers")
-            populateLocationsTable(locationsDbConnection, "from_providers", ctxData + piggyCardsData + cardsRelayData)
-            createDuplicatesTable(locationsDbConnection)
-            populateDuplicatesTable(locationsDbConnection, withoutCardsRelay.matchInfo, ctxData, piggyCardsData)
-            createLocationsTable(locationsDbConnection, "final")
-            populateLocationsTable(locationsDbConnection, "final", withCardsRelay.merchants)
+            inTransaction(locationsDbConnection) {
+                createLocationsTable(locationsDbConnection, "from_providers")
+                populateLocationsTable(locationsDbConnection, "from_providers", ctxData + piggyCardsData + cardsRelayData)
+                createDuplicatesTable(locationsDbConnection)
+                populateDuplicatesTable(locationsDbConnection, withoutCardsRelay.matchInfo, ctxData, piggyCardsData)
+                createLocationsTable(locationsDbConnection, "final")
+                populateLocationsTable(locationsDbConnection, "final", withCardsRelay.merchants)
+            }
         } catch (ex: SQLException) {
             logger.error(ex.message, ex)
             throw ex
@@ -409,14 +411,16 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
     ) {
         val dbConnection = DriverManager.getConnection("jdbc:sqlite:${dbFile.path}")
         try {
-            var prepStatement = dbConnection.prepareStatement(MerchantData.INSERT_STATEMENT)
-            syncData(transferFlow(dcgData + combined.merchants, prepStatement), prepStatement)
+            inTransaction(dbConnection) {
+                var prepStatement = dbConnection.prepareStatement(MerchantData.INSERT_STATEMENT)
+                syncData(transferFlow(dcgData + combined.merchants, prepStatement), prepStatement)
 
-            prepStatement = dbConnection.prepareStatement(GiftCardProvider.INSERT_STATEMENT)
-            syncData(transferFlow(combined.giftCardProviders, prepStatement), prepStatement)
+                prepStatement = dbConnection.prepareStatement(GiftCardProvider.INSERT_STATEMENT)
+                syncData(transferFlow(combined.giftCardProviders, prepStatement), prepStatement)
 
-            prepStatement = dbConnection.prepareStatement(AtmLocation.INSERT_STATEMENT)
-            syncData(transferFlow(atmData, prepStatement), prepStatement)
+                prepStatement = dbConnection.prepareStatement(AtmLocation.INSERT_STATEMENT)
+                syncData(transferFlow(atmData, prepStatement), prepStatement)
+            }
         } catch (ex: SQLException) {
             logger.error(ex.message, ex)
             throw ex
@@ -424,6 +428,27 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             if (!dbConnection.isClosed) {
                 dbConnection.close()
             }
+        }
+    }
+
+    /**
+     * Runs [block] as one transaction. Under autocommit SQLite commits, and syncs to
+     * disk, after every inserted row, which made writing ~150k rows take minutes.
+     * The connection is left in manual-commit mode; callers close it afterwards.
+     */
+    private inline fun <R> inTransaction(connection: Connection, block: () -> R): R {
+        connection.autoCommit = false
+        try {
+            val result = block()
+            connection.commit()
+            return result
+        } catch (ex: Throwable) {
+            try {
+                connection.rollback()
+            } catch (rollbackEx: SQLException) {
+                ex.addSuppressed(rollbackEx)
+            }
+            throw ex
         }
     }
 
