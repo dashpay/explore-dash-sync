@@ -178,3 +178,9 @@ switch to `explore-v5.db`.
 
 CardsRelay v1 runs on Dash testnet only (`https://api-staging1.cardsrelay.com`), so production
 syncs skip it and `explore-v5.db` currently matches `explore-v4.db` in production.
+If CardsRelay cannot be reached, the sync publishes v5 with CardsRelay's records from the
+previous run instead, read from that run's locations database (`from_providers`, with the
+fetch time in `source_status`), as long as they are no older than
+`SyncProcessor.MAX_LAST_GOOD_AGE` (3 days). Slack is told either way. With no recent data,
+v5 is not published that run and its last published copy stays in place; v4 is published
+as usual.

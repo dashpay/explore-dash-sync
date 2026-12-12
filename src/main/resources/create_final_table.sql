@@ -19,5 +19,7 @@ CREATE TABLE "final" (
     "redeemType"    TEXT,
     "savingsPercentage"    INTEGER,
     "denominationsType"    TEXT,
+    "logoLocation"    TEXT,
+    "paymentMethod"    TEXT,
     PRIMARY KEY("id" AUTOINCREMENT)
 );

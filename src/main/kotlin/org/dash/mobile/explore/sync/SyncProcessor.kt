@@ -32,6 +32,8 @@ import java.sql.DriverManager
 import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.text.SimpleDateFormat
+import java.time.Duration
+import java.time.Instant
 import java.util.*
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -60,8 +62,9 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
         /**
          * The versions to publish and the merged data each gets. When CardsRelay could not
-         * be read, versions that include it are left out, so their last published copy
-         * stays in place instead of losing every CardsRelay merchant.
+         * be read and has no recent last good data, versions that include it are left out,
+         * so their last published copy stays in place instead of losing every CardsRelay
+         * merchant.
          */
         internal fun <T> versionsToPublish(
             cardsRelayAvailable: Boolean,
@@ -75,6 +78,15 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         // from racing on /tmp files (e.g. SQLITE_READONLY_DBMOVED when one deletes
         // /tmp/explore.db while the other holds an open JDBC connection).
         private val isRunning = AtomicBoolean(false)
+
+        /**
+         * How old a provider's last good data may be and still be published when the
+         * provider cannot be reached. Past this, prices and stock are too stale to show.
+         */
+        val MAX_LAST_GOOD_AGE: Duration = Duration.ofDays(3)
+
+        internal fun isRecentEnough(fetchedAt: Instant, now: Instant): Boolean =
+            Duration.between(fetchedAt, now) <= MAX_LAST_GOOD_AGE
 
     }
 
@@ -256,27 +268,61 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val piggyCardsDataSource = PiggyCardsDataSource(slackMessenger, mode, debug)
         val piggyCardsData = piggyCardsDataSource.getDataList()
         val piggyCardsReport = piggyCardsDataSource.getReport()
+        val fetchedAt = linkedMapOf<String, Instant>()
+        Instant.now().let { now ->
+            fetchedAt["CTX"] = now
+            fetchedAt["PiggyCards"] = now
+        }
+
+        // The previous run's locations database: the baseline for the new and removed
+        // merchant report, and the last good data of a provider that fails this run.
+        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
+
         // CardsRelay feeds only v5, so a CardsRelay failure must not stop v4 being published.
         val cardsRelayDataSource = CardsRelayDataSource(slackMessenger, mode, debug)
-        val cardsRelayResult = try {
+        var cardsRelayError: Exception? = null
+        val cardsRelayFresh = try {
             cardsRelayDataSource.getDataList()
         } catch (ex: CancellationException) {
             throw ex
         } catch (ex: Exception) {
             logger.error("CardsRelay import failed: ${ex.message}", ex)
-            slackMessenger.postSlackMessage(
-                "⚠️ CardsRelay unavailable (${ex.message}): publishing only the versions without it;" +
+            cardsRelayError = ex
+            null
+        }
+        // When CardsRelay fails, its records from an earlier run are published instead, so
+        // v5 still gets this run's CTX and PiggyCards data.
+        val cardsRelayLastGood = if (cardsRelayFresh == null) {
+            lastGoodData(previousLocationsFile, CardsRelayDataSource.SOURCE)
+        } else {
+            null
+        }
+        when {
+            cardsRelayFresh != null -> fetchedAt[CardsRelayDataSource.SOURCE] = Instant.now()
+            cardsRelayLastGood != null -> {
+                fetchedAt[CardsRelayDataSource.SOURCE] = cardsRelayLastGood.fetchedAt
+                slackMessenger.postSlackMessage(
+                    "⚠️ CardsRelay unavailable (${cardsRelayError?.message}): publishing its" +
+                        " ${cardsRelayLastGood.records.size} records fetched ${cardsRelayLastGood.fetchedAt} instead",
+                    logger
+                )
+            }
+            else -> slackMessenger.postSlackMessage(
+                "⚠️ CardsRelay unavailable (${cardsRelayError?.message}) and no CardsRelay data from the last" +
+                    " ${MAX_LAST_GOOD_AGE.toDays()} days: publishing only the versions without it;" +
                     " the others keep their last published copy",
                 logger
             )
-            null
         }
-        val cardsRelayAvailable = cardsRelayResult != null
-        val cardsRelayData = cardsRelayResult.orEmpty()
-        val cardsRelayReport = if (cardsRelayAvailable) {
-            cardsRelayDataSource.getReport()
-        } else {
-            DataSourceReport(CardsRelayDataSource.SOURCE, 0, 0)
+        val cardsRelayData = cardsRelayFresh ?: cardsRelayLastGood?.records.orEmpty()
+        val cardsRelayAvailable = cardsRelayFresh != null || cardsRelayLastGood != null
+        val cardsRelayReport = when {
+            cardsRelayFresh != null -> cardsRelayDataSource.getReport()
+            else -> DataSourceReport(
+                CardsRelayDataSource.SOURCE,
+                cardsRelayData.mapNotNull { it.name }.distinct().size,
+                cardsRelayData.size
+            )
         }
 
         // Generate HTML reports
@@ -320,7 +366,6 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val versions = versionsToPublish(cardsRelayAvailable, withoutCardsRelay, withCardsRelay)
 
         // Compare to the previously created database
-        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
         previousLocationsFile?.let { locationFile ->
             logger.info("Loading previous locations data from ${locationFile.name}")
             val previousDbConnection = DriverManager.getConnection("jdbc:sqlite:${locationFile.path}")
@@ -332,7 +377,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
                     },
                     // Without a catalogue this run, every CardsRelay merchant would look removed.
                     MerchantNames(CardsRelayDataSource.SOURCE, cardsRelayDataSource.merchantList) { it }
-                        .takeIf { cardsRelayAvailable }
+                        .takeIf { cardsRelayFresh != null }
                 ).filterNotNull()
                 currentMerchants.forEach { current ->
                     val previous = loadPreviousMerchantNames(previousDbConnection, current.source)
@@ -365,6 +410,8 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             populateDuplicatesTable(locationsDbConnection, withoutCardsRelay.matchInfo, ctxData, piggyCardsData)
             createLocationsTable(locationsDbConnection, "final")
             populateLocationsTable(locationsDbConnection, "final", withCardsRelay.merchants)
+            ProviderSnapshot.createStatusTable(locationsDbConnection)
+            ProviderSnapshot.writeFetchedAt(locationsDbConnection, fetchedAt)
         } catch (ex: SQLException) {
             logger.error(ex.message, ex)
             throw ex
@@ -375,6 +422,33 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         }
         slackMessenger.postSlackMessage(report.toString(), logger)
         return MergedData(dcgData, atmData, versions)
+    }
+
+    /**
+     * [source]'s records from the previous run's locations database, if it has any that
+     * are no older than [MAX_LAST_GOOD_AGE]. Never throws: a missing fallback must not
+     * fail the run.
+     */
+    private fun lastGoodData(previousLocationsFile: File?, source: String): ProviderSnapshot.Snapshot? {
+        if (previousLocationsFile == null) {
+            logger.warn("$source: no previous locations database to fall back on")
+            return null
+        }
+        val snapshot = try {
+            ProviderSnapshot.load(previousLocationsFile, source)
+        } catch (ex: Exception) {
+            logger.warn("$source: could not read ${previousLocationsFile.name}: ${ex.message}")
+            return null
+        }
+        if (snapshot == null) {
+            logger.warn("$source: ${previousLocationsFile.name} has no records to fall back on")
+            return null
+        }
+        if (!isRecentEnough(snapshot.fetchedAt, Instant.now())) {
+            logger.warn("$source: last good data from ${snapshot.fetchedAt} is too old to publish")
+            return null
+        }
+        return snapshot
     }
 
     /** A source's current merchant names, and how to compare them with the previous run's. */
@@ -536,50 +610,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
     @Throws(SQLException::class)
     private fun populateLocationsTable(connection: Connection, tableName: String, data: List<MerchantData>) {
-        val insertSQL = """
-            INSERT INTO $tableName (
-                merchantId,
-                active, name, address1, address2, address3, address4,
-                latitude, longitude, website, phone, territory, city,
-                source, sourceId,
-                type, redeemType, savingsPercentage, denominationsType
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """.trimIndent()
-
-        connection.prepareStatement(insertSQL).use { prepStatement ->
-            for (merchant in data) {
-                prepStatement.setString(1, merchant.merchantId)
-                prepStatement.setInt(2, if (merchant.active == true) 1 else 0)
-                prepStatement.setString(3, merchant.name)
-                prepStatement.setString(4, merchant.address1)
-                prepStatement.setString(5, merchant.address2)
-                prepStatement.setString(6, merchant.address3)
-                prepStatement.setString(7, merchant.address4)
-                merchant.latitude?.let { prepStatement.setDouble(8, it) } ?: prepStatement.setNull(
-                    8,
-                    java.sql.Types.REAL
-                )
-                merchant.longitude?.let { prepStatement.setDouble(9, it) } ?: prepStatement.setNull(
-                    9,
-                    java.sql.Types.REAL
-                )
-                prepStatement.setString(10, merchant.website)
-                prepStatement.setString(11, merchant.phone)
-                prepStatement.setString(12, merchant.territory)
-                prepStatement.setString(13, merchant.city)
-                prepStatement.setString(14, merchant.source)
-                prepStatement.setString(15, merchant.sourceId)
-                prepStatement.setString(16, merchant.type)
-                prepStatement.setString(17, merchant.redeemType)
-                merchant.savingsPercentage?.let { prepStatement.setInt(18, it) } ?: prepStatement.setNull(
-                    18,
-                    java.sql.Types.INTEGER
-                )
-                prepStatement.setString(19, merchant.denominationsType)
-                prepStatement.addBatch()
-            }
-            prepStatement.executeBatch()
-        }
+        ProviderSnapshot.writeRecords(connection, tableName, data)
         logger.info("Populated locations table with ${data.size} records")
     }
 
