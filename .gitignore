@@ -7,3 +7,5 @@
 *.properties
 venv/
 piggy-login.sh
+# Local sync output, not part of the project
+actual_output.csv
