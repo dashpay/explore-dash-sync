@@ -91,6 +91,30 @@ class OnlineOnlyProviderMergeTest {
     }
 
     @Test
+    fun marksAnInactiveProviderWithoutAdvertisingItsDiscount() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val disabled = listOf(
+            online("CardsRelay", "cr-lantern-fixed", "Lantern Books", 900).apply { active = false },
+            online("CardsRelay", "cr-kestrel-fixed", "Kestrel Kites", 500).apply { active = false }
+        )
+        val result = merger.addOnlineOnlyProvider(base, disabled)
+
+        // Attached to an existing merchant: the provider is inactive and the merchant
+        // keeps its own discount and stays active.
+        val lantern = result.merchants.single { it.name == "Lantern Books" }
+        assertEquals(300, lantern.savingsPercentage)
+        assertEquals(true, lantern.active)
+        val lanternProviders = result.giftCardProviders.filter { it.merchantId == lantern.merchantId }
+        assertEquals(true, lanternProviders.single { it.provider == "PiggyCards" }.active)
+        assertEquals(false, lanternProviders.single { it.provider == "CardsRelay" }.active)
+
+        // Sold only by CardsRelay: the merchant and its provider are both inactive.
+        val kestrel = result.merchants.single { it.name == "Kestrel Kites" }
+        assertEquals(false, kestrel.active)
+        assertEquals(false, result.giftCardProviders.single { it.merchantId == kestrel.merchantId }.active)
+    }
+
+    @Test
     fun leavesTheBaseResultUnchanged() {
         val base = merger.combineMerchants(listOf(ctx, piggyCards))
         val merchantsBefore = base.merchants.toList()

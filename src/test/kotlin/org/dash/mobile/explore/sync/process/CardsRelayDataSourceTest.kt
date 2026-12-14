@@ -55,18 +55,13 @@ class CardsRelayDataSourceTest {
         entry("euro", "Euro Card", currency = "EUR")
     )
 
-    private val dataSource = CardsRelayDataSource(
-        SlackMessenger(),
-        OperationMode.TESTNET,
-        false,
-        publishDisabled = false
-    )
+    private val dataSource = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false)
 
     @Test
     fun publishesOneOnlineRecordPerMerchant() {
         val merchants = dataSource.processCatalogue(catalogue).associateBy { it.name }
 
-        assertEquals(setOf("Mock Dual", "Roblox Robux", "Mock Url", "Mock Premium"), merchants.keys)
+        assertEquals(setOf("Mock Dual", "Roblox Robux", "Mock Url", "Mock Premium", "Amazon"), merchants.keys)
         merchants.values.forEach { merchant ->
             assertEquals("online", merchant.type)
             assertEquals("online", merchant.address1)
@@ -129,10 +124,11 @@ class CardsRelayDataSourceTest {
         dataSource.processCatalogue(catalogue)
         val report = dataSource.getReport()
 
-        assertEquals(4, report.merchants)
+        assertEquals(5, report.merchants)
         assertEquals(listOf("Amazon"), report.disabledMerchants)
+        // Amazon's discount is negative too, but it cannot be bought while disabled.
         assertEquals(listOf("Mock Premium"), report.negativeDiscounts)
-        assertEquals(setOf("Mock Dual", "Roblox Robux", "Mock Url", "Mock Premium"), dataSource.merchantList)
+        assertEquals(setOf("Mock Dual", "Roblox Robux", "Mock Url", "Mock Premium", "Amazon"), dataSource.merchantList)
     }
 
     @Test
@@ -156,24 +152,17 @@ class CardsRelayDataSourceTest {
     }
 
     @Test
-    fun testnetPublishesDisabledMerchantsAndStillReportsThem() {
-        val testnet = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false)
-        val merchants = testnet.processCatalogue(catalogue)
+    fun publishesDisabledMerchantsAsInactiveInEveryMode() {
+        OperationMode.values().forEach { mode ->
+            val source = CardsRelayDataSource(SlackMessenger(), mode, false)
+            val merchants = source.processCatalogue(catalogue)
 
-        val amazon = merchants.single { it.name == "Amazon" }
-        assertEquals("amazon", amazon.merchantId)
-        assertEquals(true, amazon.active)
-        assertEquals(5, testnet.getReport().merchants)
-        assertEquals(listOf("Amazon"), testnet.getReport().disabledMerchants)
-    }
-
-    @Test
-    fun productionLeavesDisabledMerchantsOut() {
-        val production = CardsRelayDataSource(SlackMessenger(), OperationMode.PRODUCTION, false)
-        val merchants = production.processCatalogue(catalogue)
-
-        assertTrue(merchants.none { it.name == "Amazon" })
-        assertEquals(listOf("Amazon"), production.getReport().disabledMerchants)
+            val amazon = merchants.single { it.name == "Amazon" }
+            assertEquals("amazon", amazon.merchantId)
+            assertEquals(false, amazon.active, "$mode")
+            assertTrue(merchants.filter { it.name != "Amazon" }.all { it.active == true }, "$mode")
+            assertEquals(listOf("Amazon"), source.getReport().disabledMerchants)
+        }
     }
 
     @Test
@@ -187,6 +176,7 @@ class CardsRelayDataSourceTest {
         )
 
         assertEquals(listOf("dominos"), merchants.mapNotNull { it.merchantId })
+        assertEquals(true, merchants.single().active)
         assertTrue(testnet.getReport().disabledMerchants.isEmpty())
     }
 

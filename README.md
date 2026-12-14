@@ -178,7 +178,9 @@ switch to `explore-v5.db`.
 
 CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in production and from
 `https://api-staging1.cardsrelay.com` (Dash testnet) on testnet and devnet, using
-`?country=US&currency=USD`.
+`?country=US&currency=USD`. Merchants CardsRelay lists as disabled are published with
+`active = 0` on their `gift_card_providers` row, and on the merchant rows too when only
+CardsRelay sells them; a disabled provider's discount does not raise the merchant's.
 If CardsRelay cannot be reached, the sync publishes v5 with CardsRelay's records from the
 previous run instead, read from that run's locations database (`from_providers`, with the
 fetch time in `source_status`), as long as they are no older than

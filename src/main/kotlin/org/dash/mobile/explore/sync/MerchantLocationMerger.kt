@@ -243,9 +243,12 @@ class MerchantLocationMerger(private val debug: Boolean) {
             val existingIndex = onlineIndex[normalizedName]
             if (existingIndex != null) {
                 val existing = merchants[existingIndex]
-                merchants[existingIndex] = existing.copy(
-                    savingsPercentage = max(existing.savingsPercentage ?: 0, item.savingsPercentage ?: 0)
-                )
+                // An inactive provider cannot sell, so its discount is not advertised.
+                if (item.active == true) {
+                    merchants[existingIndex] = existing.copy(
+                        savingsPercentage = max(existing.savingsPercentage ?: 0, item.savingsPercentage ?: 0)
+                    )
+                }
                 addGiftcardProvider(item.copy(merchantId = existing.merchantId), sourceMerchantId, providers)
                 attached++
             } else {

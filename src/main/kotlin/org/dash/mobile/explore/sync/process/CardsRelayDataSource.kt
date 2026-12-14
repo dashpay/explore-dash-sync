@@ -55,16 +55,14 @@ private const val READ_TIMEOUT_SECONDS = 60L
  * The explore database holds one provider row per merchant, so [selectProduct] keeps
  * one product per merchant name.
  *
- * [publishDisabled] also publishes merchants CardsRelay lists as disabled, as if they were
- * enabled. It is on for testnet and devnet so testers can see how CardsRelay's merchants
- * match CTX and PiggyCards ones while its production catalogue is not available; ordering
- * one of them is refused by CardsRelay. Production leaves disabled merchants out, like CTX.
+ * Merchants CardsRelay lists as disabled are published too, marked inactive
+ * (`active = 0`), so the wallet can show them as unavailable rather than not at all.
+ * The merger carries the mark into their gift_card_providers row.
  */
 class CardsRelayDataSource(
     slackMessenger: SlackMessenger,
     private val operationMode: OperationMode,
-    debugMode: Boolean,
-    private val publishDisabled: Boolean = operationMode != OperationMode.PRODUCTION
+    debugMode: Boolean
 ) : DataSource<MerchantData>(slackMessenger, debugMode) {
     override val logger = LoggerFactory.getLogger(CardsRelayDataSource::class.java)!!
 
@@ -159,13 +157,13 @@ class CardsRelayDataSource(
         outcomes.clear()
         catalogue = entries
 
-        // Disabled merchant names by match key, so a merchant with any orderable product
+        // Disabled merchant names by match key, so a merchant with any enabled product
         // can be left out of the disabled list below.
         val disabled = sortedMapOf<String, String>()
-        // Orderable entries, keyed the way the merger matches names (see
+        // Enabled and disabled entries, keyed the way the merger matches names (see
         // MerchantNameNormalizer.matchKey). Grouping on anything finer would let two
         // listings of one merchant through, and the merger would then keep the second.
-        val orderable = arrayListOf<Pair<String, Endpoint.CatalogEntry>>()
+        val listed = arrayListOf<Pair<String, Endpoint.CatalogEntry>>()
         catalogue.forEach { entry ->
             val id = entry.id.orEmpty()
             val rawName = entry.name
@@ -180,33 +178,30 @@ class CardsRelayDataSource(
                 entry.enabled != true -> {
                     outcomes[id] = "disabled"
                     disabled.putIfAbsent(key, MerchantNameNormalizer.normalizeName(rawName))
-                    if (publishDisabled) {
-                        orderable.add(key to entry)
-                    }
+                    listed.add(key to entry)
                 }
-                else -> orderable.add(key to entry)
+                else -> listed.add(key to entry)
             }
         }
 
         val negativeDiscounts = arrayListOf<String>()
         val merchants = arrayListOf<MerchantData>()
-        orderable.groupBy({ it.first }, { it.second })
-            .forEach { (key, listed) ->
+        listed.groupBy({ it.first }, { it.second })
+            .forEach { (key, merchantProducts) ->
                 // A disabled product is only published when its merchant has no enabled one.
-                val enabled = listed.filter { it.enabled == true }
-                val products = enabled.ifEmpty { listed }
+                val enabled = merchantProducts.filter { it.enabled == true }
+                val products = enabled.ifEmpty { merchantProducts }
                 val chosen = selectProduct(products)
                 // Grouped entries can differ in case or apostrophes; publish the chosen one's.
                 val name = MerchantNameNormalizer.normalizeName(chosen.name.orEmpty())
                 if (enabled.isNotEmpty()) {
-                    // Still reported as disabled when it is published only for testing.
                     disabled.remove(key)
                 }
                 products.forEach {
                     outcomes[it.id.orEmpty()] = when {
                         it !== chosen -> "collapsed into ${chosen.id}"
                         it.enabled == true -> "published"
-                        else -> "published although disabled (testing only)"
+                        else -> "published as inactive (disabled)"
                     }
                 }
                 if (products.size > 1) {
@@ -215,7 +210,7 @@ class CardsRelayDataSource(
                     )
                 }
                 val merchantData = convert(name, chosen)
-                if ((merchantData.savingsPercentage ?: 0) < 0) {
+                if (merchantData.active == true && (merchantData.savingsPercentage ?: 0) < 0) {
                     negativeDiscounts.add(name)
                 }
                 merchantList.add(name)
@@ -285,7 +280,7 @@ class CardsRelayDataSource(
             // the id the wallet orders with, so it must be the product id, not
             // CardsRelay's merchant UUID.
             merchantId = entry.id
-            active = true
+            active = entry.enabled == true
             this.name = name
             address1 = ONLINE_ADDRESS
             address2 = null
