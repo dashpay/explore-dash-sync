@@ -42,4 +42,22 @@ class CTXSpendDataSourceTest {
         assertEquals(listOf("b"), kept.map { it["id"].asString })
         assertEquals(setOf("a", "b"), seen)
     }
+
+    @Test
+    fun skipsRecordsWithNoId() {
+        // Without this, every id-less record shares the "" dedupe slot: the first is kept
+        // with an empty sourceId and the rest vanish silently across all merchants.
+        val idless = JsonObject().apply { addProperty("merchantId", "gap") }
+        val blankId = location("", "gap")
+        val seen = hashSetOf<String>()
+
+        val kept = dataSource.keepMerchantLocations(
+            "gap",
+            records(idless, location("a", "gap"), blankId),
+            seen
+        )
+
+        assertEquals(listOf("a"), kept.map { it["id"].asString })
+        assertEquals(setOf("a"), seen)
+    }
 }

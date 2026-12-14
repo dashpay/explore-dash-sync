@@ -218,6 +218,10 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     /**
      * The records in one merchant's /locations response that belong to [merchantId] and
      * whose id is not in [seenIds] yet. Adds the kept ids to [seenIds].
+     *
+     * A record with no id is skipped and logged. It cannot be deduped (every one of them
+     * would share the "" slot, so the first would be kept and the rest silently dropped
+     * across all merchants) and it would reach the database with an empty sourceId.
      */
     internal fun keepMerchantLocations(
         merchantId: String,
@@ -227,7 +231,15 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         .filter { it.isJsonObject }
         .map { it.asJsonObject }
         .filter { it.optString("merchantId") == merchantId }
-        .filter { seenIds.add(it.optString("id")) }
+        .filter { record ->
+            val id = record.optString("id")
+            if (id.isBlank()) {
+                logger.warn("CTXSpend /locations record for merchant {} has no id, skipping it", merchantId)
+                false
+            } else {
+                seenIds.add(id)
+            }
+        }
 
     /**
      * Maps a nested /locations record onto the flat shape the rest of this class works
@@ -417,7 +429,7 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
                             ?: "unknown"
                         invalidLocations[locationKey] = locationData
                     }
-                } ?: logMissingMerchant(merchantId, merchants)
+                } ?: logMissingMerchant(merchantId, merchants, disabledMerchants)
             }
         }
         val synthesized = emitSyntheticOnlineLocations(merchants)
@@ -437,7 +449,17 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
     private val missingMerchants = hashSetOf<String>()
 
-    private fun logMissingMerchant(merchantId: JsonElement, merchants: Map<String, JsonObject>) {
+    private fun logMissingMerchant(
+        merchantId: JsonElement,
+        merchants: Map<String, JsonObject>,
+        disabledMerchants: Map<String, JsonObject>
+    ) {
+        // Disabled merchants' locations are fetched only so the count can be checked
+        // against the /locations total, and are then dropped on purpose. They are not
+        // missing, and counting them here would bury the unknown ids this warns about.
+        if (merchantId.asString in disabledMerchants) {
+            return
+        }
         // Set.add returns true only the first time the id is seen, so each missing
         // merchant is warned about exactly once.
         if (missingMerchants.add(merchantId.asString)) {
