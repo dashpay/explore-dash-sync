@@ -90,7 +90,7 @@ class MerchantLocationMerger(private val debug: Boolean) {
         matched.forEach { match ->
             val ctxData = lists[0][match.ctxIndex]
             val piggyCardsData = lists[1][match.piggyIndex]
-            val maxSavings = max(ctxData.savingsPercentage ?: 0, piggyCardsData.savingsPercentage ?: 0)
+            val maxSavings = bestSavings(ctxData, piggyCardsData)
             val mergedData = ctxData.copy(
                 merchantId = ctxData.merchantId,
                 savingsPercentage = maxSavings,
@@ -150,10 +150,7 @@ class MerchantLocationMerger(private val debug: Boolean) {
                     }
                     if (existingOnlineItem != null) {
                         // Update existing online merchant with max savings
-                        val maxSavings = max(
-                            piggyCardsItem.savingsPercentage ?: 0,
-                            existingOnlineItem.savingsPercentage ?: 0
-                        )
+                        val maxSavings = bestSavings(existingOnlineItem, piggyCardsItem)
                         resultsNew.remove(existingOnlineItem)
                         resultsNew.add(existingOnlineItem.copy(
                             name = MerchantNameNormalizer.getNormalizedName(piggyCardsItem.name),
@@ -243,12 +240,7 @@ class MerchantLocationMerger(private val debug: Boolean) {
             val existingIndex = onlineIndex[normalizedName]
             if (existingIndex != null) {
                 val existing = merchants[existingIndex]
-                // An inactive provider cannot sell, so its discount is not advertised.
-                if (item.active == true) {
-                    merchants[existingIndex] = existing.copy(
-                        savingsPercentage = max(existing.savingsPercentage ?: 0, item.savingsPercentage ?: 0)
-                    )
-                }
+                merchants[existingIndex] = existing.copy(savingsPercentage = bestSavings(existing, item))
                 addGiftcardProvider(item.copy(merchantId = existing.merchantId), sourceMerchantId, providers)
                 attached++
             } else {
@@ -268,6 +260,15 @@ class MerchantLocationMerger(private val debug: Boolean) {
         )
         return CombinedResult(merchants, providers.values.toList(), base.matchInfo)
     }
+
+    /**
+     * The highest discount among [records] that are active. A disabled provider cannot
+     * sell, so its discount is never the merchant's. When none is active, the first
+     * record keeps its own discount.
+     */
+    private fun bestSavings(vararg records: MerchantData): Int =
+        records.filter { it.active != false }.maxOfOrNull { it.savingsPercentage ?: 0 }
+            ?: records.first().savingsPercentage ?: 0
 
     private fun addGiftcardProvider(
         merchant: MerchantData,

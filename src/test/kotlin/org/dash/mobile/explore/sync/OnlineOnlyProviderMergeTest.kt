@@ -115,6 +115,19 @@ class OnlineOnlyProviderMergeTest {
     }
 
     @Test
+    fun leavesAnInactiveProvidersDiscountOutWhenMergingCtxAndPiggyCards() {
+        val result = merger.combineMerchants(
+            listOf(
+                listOf(online("CTX", "ctx-wren", "Wren Outfitters", 200)),
+                listOf(online("PiggyCards", "pc-wren", "Wren Outfitters", 900).apply { active = false })
+            )
+        )
+
+        val wren = result.merchants.single { it.name == "Wren Outfitters" && it.type == "online" }
+        assertEquals(200, wren.savingsPercentage)
+    }
+
+    @Test
     fun leavesTheBaseResultUnchanged() {
         val base = merger.combineMerchants(listOf(ctx, piggyCards))
         val merchantsBefore = base.merchants.toList()
