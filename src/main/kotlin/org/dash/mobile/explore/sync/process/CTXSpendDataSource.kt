@@ -590,8 +590,15 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     /**
      * Mirrors the shape of a CTX online location record so [convert] produces the same
      * MerchantData it would for one CTX sent itself.
+     *
+     * No latitude or longitude is set: an online record has no place on the map, and
+     * [convertJsonData] maps the absent keys to null, which is what CardsRelay and
+     * PiggyCards publish for theirs. Writing 0.0 instead put every one of these
+     * merchants at Null Island, and collapsed them into a single bucket in
+     * MerchantLocationMerger.coordinatePriorityMatching, which skips null coordinates
+     * but not zeroes.
      */
-    private fun syntheticOnlineLocation(merchantId: String, merchant: JsonObject) = JsonObject().apply {
+    internal fun syntheticOnlineLocation(merchantId: String, merchant: JsonObject) = JsonObject().apply {
         addProperty("merchantId", merchantId)
         addProperty("sourceId", merchantId)
         addProperty("name", merchant["name"]?.asString ?: "")
@@ -599,8 +606,6 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         addProperty("address2", "")
         addProperty("city", "")
         addProperty("phone", "")
-        addProperty("latitude", 0.0)
-        addProperty("longitude", 0.0)
     }
 
     private fun isValidLocation(type: String?, location: JsonObject): Boolean {
