@@ -1,6 +1,7 @@
 package org.dash.mobile.explore.sync.process
 
 import com.google.gson.JsonArray
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import org.dash.mobile.explore.sync.OperationMode
 import org.dash.mobile.explore.sync.slack.SlackMessenger
@@ -72,5 +73,16 @@ class CTXSpendDataSourceTest {
 
         assertFalse(location.has("latitude"), "synthetic online record must not set a latitude")
         assertFalse(location.has("longitude"), "synthetic online record must not set a longitude")
+    }
+
+    @Test
+    fun survivesAJsonNullName() {
+        // Gson returns a JsonNull instance for "name": null, and JsonNull.getAsString()
+        // throws, which aborted the whole sync rather than this one merchant.
+        val merchant = JsonObject().apply { add("name", JsonNull.INSTANCE) }
+
+        val location = dataSource.syntheticOnlineLocation("target", merchant)
+
+        assertEquals("", location["name"].asString)
     }
 }

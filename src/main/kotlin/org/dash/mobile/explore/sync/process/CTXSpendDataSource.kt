@@ -276,7 +276,15 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         get(key)?.takeIf { it.isJsonObject }?.asJsonObject ?: JsonObject()
 
     private fun JsonObject.optString(key: String): String =
-        get(key)?.takeIf { it.isJsonPrimitive }?.asString ?: ""
+        optStringOrNull(key) ?: ""
+
+    /**
+     * The string at [key], or null when it is absent, JSON null or not a primitive.
+     * Gson hands back a JsonNull instance for an explicit null, and JsonNull.getAsString()
+     * throws, so a bare get(key)?.asString aborts the whole sync on one bad record.
+     */
+    private fun JsonObject.optStringOrNull(key: String): String? =
+        get(key)?.takeIf { it.isJsonPrimitive }?.asString
 
     private fun JsonObject.optDouble(key: String): Double =
         get(key)?.takeIf { it.isJsonPrimitive }?.asString?.toDoubleOrNull() ?: 0.0
@@ -364,7 +372,14 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
                     responseData.forEach { merchant ->
                         val merchantData = merchant.asJsonObject
-                        if (merchants.containsKey(merchantData["id"].asString)) {
+                        val id = merchantData.optString("id")
+                        if (id.isBlank()) {
+                            // Keying these on "" would make every id-less merchant
+                            // overwrite the last, exactly as blank location ids once did.
+                            logger.warn("CTXSpend merchant has no id, skipping it")
+                            return@forEach
+                        }
+                        if (merchants.containsKey(id)) {
                             logger.warn("merchant already exists")
                         }
                         // Exclude merchants CTX does not have live for us. Their locations
@@ -373,10 +388,10 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
                         // through to logMissingMerchant below).
                         val disabled = !isLive(merchantData)
                         if (!disabled) {
-                            merchants[merchantData["id"].asString] = merchantData.deepCopy()
-                            merchantList.add(merchantData["name"].asString)
+                            merchants[id] = merchantData.deepCopy()
+                            merchantList.add(merchantData.optString("name"))
                         } else {
-                            disabledMerchants[merchantData["id"].asString] = merchantData.deepCopy()
+                            disabledMerchants[id] = merchantData.deepCopy()
                         }
                     }
                 } else {
@@ -418,14 +433,14 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
                         if (merchantData.name.isNullOrEmpty() || merchantData.address1?.contains("Address 1") == true) {
                             invalid++
-                            invalidLocations[locationData["merchantId"].asString] = locationData
+                            invalidLocations[locationData.optString("merchantId")] = locationData
                         } else {
                             emit(merchantData)
                         }
                     } else {
                         invalid++
-                        val locationKey = locationData["id"]?.asString
-                            ?: locationData["merchantId"]?.asString
+                        val locationKey = locationData.optStringOrNull("id")
+                            ?: locationData.optStringOrNull("merchantId")
                             ?: "unknown"
                         invalidLocations[locationKey] = locationData
                     }
@@ -443,7 +458,7 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
             "CTX",
             merchants.size,
             counter,
-            disabledMerchants.map { it.value["name"].asString }
+            disabledMerchants.map { it.value.optString("name") }
         )
     }
 
@@ -561,13 +576,13 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     ): Int {
         var synthesized = 0
         for ((merchantId, merchant) in merchants) {
-            val merchantType = merchant["type"]?.asString
+            val merchantType = merchant.optStringOrNull("type")
             if (merchantType != ANY_TYPE && merchantType != ONLINE_TYPE) {
                 continue
             }
             // If CTX ever starts sending these, use theirs rather than adding a duplicate.
             val hasOnlineLocation = merchantLocations[merchantId]?.any {
-                it["address1"]?.asString == ONLINE_ADDRESS
+                it.optStringOrNull("address1") == ONLINE_ADDRESS
             } ?: false
             if (hasOnlineLocation) {
                 continue
@@ -601,7 +616,7 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     internal fun syntheticOnlineLocation(merchantId: String, merchant: JsonObject) = JsonObject().apply {
         addProperty("merchantId", merchantId)
         addProperty("sourceId", merchantId)
-        addProperty("name", merchant["name"]?.asString ?: "")
+        addProperty("name", merchant.optString("name"))
         addProperty("address1", ONLINE_ADDRESS)
         addProperty("address2", "")
         addProperty("city", "")
@@ -628,11 +643,11 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
 
     private fun getType(merchant: JsonObject, location: JsonObject): String? {
 
-        val merchantType = merchant["type"]?.asString
+        val merchantType = merchant.optStringOrNull("type")
         val isPhysical = merchantType == "physical" || merchantType == "any"
         // CTX uses "any" for merchants redeemable both online and in-store
         val isOnline = merchantType == "online" || merchantType == "any"
-        val locationAddress1 = location["address1"]?.asString
+        val locationAddress1 = location.optStringOrNull("address1")
         return when {
             // CTX marks an online-redemption record with the literal address "online";
             // every other record is a storefront. This also classifies the online records
@@ -694,14 +709,14 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     private fun writeMerchantEntry(writer: Writer, id: String, m: JsonObject, locationCount: Int) {
         val entry = JsonObject().apply {
             addProperty("id", id)
-            addProperty("name", m["name"]?.asString ?: "")
-            addProperty("enabled", m["enabled"]?.asString ?: "")
-            addProperty("logoUrl", m["logoUrl"]?.asString ?: "")
-            addProperty("website", m["website"]?.asString ?: "")
+            addProperty("name", m.optString("name"))
+            addProperty("enabled", m.optString("enabled"))
+            addProperty("logoUrl", m.optString("logoUrl"))
+            addProperty("website", m.optString("website"))
             addProperty("savingsPercentage", m["savingsPercentage"]?.let { if (!it.isJsonNull) it.asInt else null })
-            addProperty("redeemType", m["redeemType"]?.asString ?: "")
-            addProperty("denominationsType", m["denominationsType"]?.asString ?: "")
-            addProperty("type", m["type"]?.asString ?: "")
+            addProperty("redeemType", m.optString("redeemType"))
+            addProperty("denominationsType", m.optString("denominationsType"))
+            addProperty("type", m.optString("type"))
             addProperty("locationCount", locationCount)
         }
         writer.write("        " + toJsScriptSafe(entry))
