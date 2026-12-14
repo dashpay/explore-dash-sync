@@ -505,11 +505,16 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     /**
      * CTX's "status" is the effective state: its own "enabled" flag AND the status of the
      * link to our account, so a merchant can be enabled yet not actually available to us.
-     * Fall back to "enabled" if the field is ever absent.
+     * Fall back to "enabled" if the field is ever absent or null.
+     *
+     * Both reads are guarded with isJsonPrimitive: Gson hands back a JsonNull instance,
+     * not Kotlin null, for an explicit JSON null, and JsonNull.getAsString() throws.
+     * CTX is not wrapped in a try/catch upstream, so that would abort the whole sync.
      */
     private fun isLive(merchant: JsonObject): Boolean {
-        val status = merchant["status"]?.asString
-        return if (status != null) status == STATUS_ENABLED else merchant["enabled"]?.asBoolean ?: false
+        val status = merchant["status"]?.takeIf { it.isJsonPrimitive }?.asString
+        return if (status != null) status == STATUS_ENABLED
+        else merchant["enabled"]?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
     }
 
     /**
