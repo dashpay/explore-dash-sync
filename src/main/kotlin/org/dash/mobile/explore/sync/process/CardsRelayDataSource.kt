@@ -15,6 +15,7 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import retrofit2.http.GET
 import retrofit2.http.Header
+import retrofit2.http.Query
 import java.io.File
 import java.io.IOException
 import java.time.LocalDate
@@ -22,15 +23,22 @@ import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
-// CardsRelay v1 runs on Dash testnet only. There is no production API yet, so
-// PRODUCTION syncs skip this source until CardsRelay gives us a production URL.
+// Production (Dash mainnet) and staging (Dash testnet), chosen by the sync's operation mode
+// the same way CTXSpendDataSource picks its URL.
+private const val PRODUCTION_BASE_URL = "https://api.cardsrelay.com/"
 private const val TESTNET_BASE_URL = "https://api-staging1.cardsrelay.com/"
 
-// Every CardsRelay request must name its client. The catalogue can differ per client
-// (the response carries Vary: X-Client-Id), and one explore database serves both
-// wallets, so this should become a server-side id once CardsRelay issues one.
+// Every CardsRelay request must name its client. The same ids are used on staging and
+// production, and CardsRelay shows dcg_android and dcg_ios the same catalogue, so the
+// one explore database serves both wallets.
 private const val HEADER_CLIENT_ID = "X-Client-Id"
 private const val CLIENT_ID = "dcg_android"
+
+// The explore database lists US merchants priced in US dollars. Asking the catalogue for
+// just those keeps the download small now that it carries more than one supplier;
+// processCatalogue still checks every entry. country=US also returns GLOBAL entries.
+private const val CATALOG_COUNTRY = "US"
+private const val CATALOG_CURRENCY = "USD"
 
 private const val CONNECT_TIMEOUT_SECONDS = 20L
 private const val WRITE_TIMEOUT_SECONDS = 20L
@@ -58,8 +66,8 @@ class CardsRelayDataSource(
     val merchantList = hashSetOf<String>()
     private var dataSourceReport: DataSourceReport? = null
 
-    private val baseUrl: String? = when (operationMode) {
-        OperationMode.PRODUCTION -> null
+    internal val baseUrl: String = when (operationMode) {
+        OperationMode.PRODUCTION -> PRODUCTION_BASE_URL
         OperationMode.TESTNET, OperationMode.DEVNET -> TESTNET_BASE_URL
     }
 
@@ -94,17 +102,21 @@ class CardsRelayDataSource(
         )
 
         @GET("catalog")
-        suspend fun getCatalog(@Header(HEADER_CLIENT_ID) clientId: String): List<CatalogEntry>
+        suspend fun getCatalog(
+            @Header(HEADER_CLIENT_ID) clientId: String,
+            @Query("country") country: String,
+            @Query("currency") currency: String
+        ): List<CatalogEntry>
     }
 
-    private val apiService: Endpoint? = baseUrl?.let { url ->
+    private val apiService: Endpoint = baseUrl.let { url ->
         val okHttpClient = OkHttpClient.Builder()
             .connectTimeout(CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .writeTimeout(WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .readTimeout(READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
             .also { client ->
                 val logging = HttpLoggingInterceptor { message -> println(message) }
-                // BODY would print the whole ~470 KB catalogue; headers are enough here.
+                // BODY would print the whole catalogue; headers are enough here.
                 logging.level = HttpLoggingInterceptor.Level.HEADERS
                 client.addInterceptor(logging)
             }
@@ -122,16 +134,11 @@ class CardsRelayDataSource(
         merchantList.clear()
         outcomes.clear()
 
-        if (apiService == null) {
-            logger.notice("CardsRelay has no $operationMode API yet - skipping")
-            catalogue = listOf()
-            dataSourceReport = DataSourceReport(SOURCE, 0, 0)
-            return@flow
-        }
-
         logger.notice("Importing data from CardsRelay ($baseUrl)")
         // 503 means the catalogue has not loaded yet; withRetry waits and asks again.
-        val entries = withRetry("CardsRelay /catalog") { apiService.getCatalog(CLIENT_ID) }
+        val entries = withRetry("CardsRelay /catalog") {
+            apiService.getCatalog(CLIENT_ID, CATALOG_COUNTRY, CATALOG_CURRENCY)
+        }
         logger.info("CardsRelay catalogue entries: ${entries.size}")
         processCatalogue(entries).forEach { emit(it) }
     }

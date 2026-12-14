@@ -1,6 +1,5 @@
 package org.dash.mobile.explore.sync.process
 
-import kotlinx.coroutines.runBlocking
 import org.dash.mobile.explore.sync.OperationMode
 import org.dash.mobile.explore.sync.process.CardsRelayDataSource.Endpoint.CatalogEntry
 import org.dash.mobile.explore.sync.slack.SlackMessenger
@@ -152,10 +151,18 @@ class CardsRelayDataSourceTest {
     }
 
     @Test
-    fun productionHasNoCardsRelaySourceYet() = runBlocking {
-        val production = CardsRelayDataSource(SlackMessenger(), OperationMode.PRODUCTION, false)
-
-        assertTrue(production.getDataList().isEmpty())
-        assertEquals(0, production.getReport().merchants)
+    fun eachModeUsesItsOwnServer() {
+        assertEquals(
+            "https://api.cardsrelay.com/",
+            CardsRelayDataSource(SlackMessenger(), OperationMode.PRODUCTION, false).baseUrl
+        )
+        assertEquals(
+            "https://api-staging1.cardsrelay.com/",
+            CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false).baseUrl
+        )
+        assertEquals(
+            "https://api-staging1.cardsrelay.com/",
+            CardsRelayDataSource(SlackMessenger(), OperationMode.DEVNET, false).baseUrl
+        )
     }
 }

@@ -176,8 +176,9 @@ written, without CardsRelay, because released wallets read `explore-v4.db` and t
 gift card provider they do not recognise as CTX. Only wallets that support CardsRelay should
 switch to `explore-v5.db`.
 
-CardsRelay v1 runs on Dash testnet only (`https://api-staging1.cardsrelay.com`), so production
-syncs skip it and `explore-v5.db` currently matches `explore-v4.db` in production.
+CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in production and from
+`https://api-staging1.cardsrelay.com` (Dash testnet) on testnet and devnet, using
+`?country=US&currency=USD`.
 If CardsRelay cannot be reached, the sync publishes v5 with CardsRelay's records from the
 previous run instead, read from that run's locations database (`from_providers`, with the
 fetch time in `source_status`), as long as they are no older than
