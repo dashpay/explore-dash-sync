@@ -55,7 +55,12 @@ class CardsRelayDataSourceTest {
         entry("euro", "Euro Card", currency = "EUR")
     )
 
-    private val dataSource = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false)
+    private val dataSource = CardsRelayDataSource(
+        SlackMessenger(),
+        OperationMode.TESTNET,
+        false,
+        publishDisabled = false
+    )
 
     @Test
     fun publishesOneOnlineRecordPerMerchant() {
@@ -148,6 +153,41 @@ class CardsRelayDataSourceTest {
         assertEquals("Albertson's", merchants.single { it.merchantId == "albertsons-good" }.name)
         // A merchant with an orderable product is not reported as disabled.
         assertTrue(dataSource.getReport().disabledMerchants.isEmpty())
+    }
+
+    @Test
+    fun testnetPublishesDisabledMerchantsAndStillReportsThem() {
+        val testnet = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false)
+        val merchants = testnet.processCatalogue(catalogue)
+
+        val amazon = merchants.single { it.name == "Amazon" }
+        assertEquals("amazon", amazon.merchantId)
+        assertEquals(true, amazon.active)
+        assertEquals(5, testnet.getReport().merchants)
+        assertEquals(listOf("Amazon"), testnet.getReport().disabledMerchants)
+    }
+
+    @Test
+    fun productionLeavesDisabledMerchantsOut() {
+        val production = CardsRelayDataSource(SlackMessenger(), OperationMode.PRODUCTION, false)
+        val merchants = production.processCatalogue(catalogue)
+
+        assertTrue(merchants.none { it.name == "Amazon" })
+        assertEquals(listOf("Amazon"), production.getReport().disabledMerchants)
+    }
+
+    @Test
+    fun anEnabledProductWinsOverABetterDisabledOne() {
+        val testnet = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false)
+        val merchants = testnet.processCatalogue(
+            listOf(
+                entry("dominos", "Domino's", savings = 100),
+                entry("disabled-dominos", "Dominos", enabled = false, savings = 900)
+            )
+        )
+
+        assertEquals(listOf("dominos"), merchants.mapNotNull { it.merchantId })
+        assertTrue(testnet.getReport().disabledMerchants.isEmpty())
     }
 
     @Test

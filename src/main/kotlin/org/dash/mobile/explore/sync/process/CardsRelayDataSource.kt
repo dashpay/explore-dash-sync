@@ -54,11 +54,17 @@ private const val READ_TIMEOUT_SECONDS = 60L
  * a fixed and a range listing of the same card, or many fixed products under one name.
  * The explore database holds one provider row per merchant, so [selectProduct] keeps
  * one product per merchant name.
+ *
+ * [publishDisabled] also publishes merchants CardsRelay lists as disabled, as if they were
+ * enabled. It is on for testnet and devnet so testers can see how CardsRelay's merchants
+ * match CTX and PiggyCards ones while its production catalogue is not available; ordering
+ * one of them is refused by CardsRelay. Production leaves disabled merchants out, like CTX.
  */
 class CardsRelayDataSource(
     slackMessenger: SlackMessenger,
     private val operationMode: OperationMode,
-    debugMode: Boolean
+    debugMode: Boolean,
+    private val publishDisabled: Boolean = operationMode != OperationMode.PRODUCTION
 ) : DataSource<MerchantData>(slackMessenger, debugMode) {
     override val logger = LoggerFactory.getLogger(CardsRelayDataSource::class.java)!!
 
@@ -174,6 +180,9 @@ class CardsRelayDataSource(
                 entry.enabled != true -> {
                     outcomes[id] = "disabled"
                     disabled.putIfAbsent(key, MerchantNameNormalizer.normalizeName(rawName))
+                    if (publishDisabled) {
+                        orderable.add(key to entry)
+                    }
                 }
                 else -> orderable.add(key to entry)
             }
@@ -182,13 +191,23 @@ class CardsRelayDataSource(
         val negativeDiscounts = arrayListOf<String>()
         val merchants = arrayListOf<MerchantData>()
         orderable.groupBy({ it.first }, { it.second })
-            .forEach { (key, products) ->
+            .forEach { (key, listed) ->
+                // A disabled product is only published when its merchant has no enabled one.
+                val enabled = listed.filter { it.enabled == true }
+                val products = enabled.ifEmpty { listed }
                 val chosen = selectProduct(products)
                 // Grouped entries can differ in case or apostrophes; publish the chosen one's.
                 val name = MerchantNameNormalizer.normalizeName(chosen.name.orEmpty())
-                disabled.remove(key)
+                if (enabled.isNotEmpty()) {
+                    // Still reported as disabled when it is published only for testing.
+                    disabled.remove(key)
+                }
                 products.forEach {
-                    outcomes[it.id.orEmpty()] = if (it === chosen) "published" else "collapsed into ${chosen.id}"
+                    outcomes[it.id.orEmpty()] = when {
+                        it !== chosen -> "collapsed into ${chosen.id}"
+                        it.enabled == true -> "published"
+                        else -> "published although disabled (testing only)"
+                    }
                 }
                 if (products.size > 1) {
                     logger.info(
