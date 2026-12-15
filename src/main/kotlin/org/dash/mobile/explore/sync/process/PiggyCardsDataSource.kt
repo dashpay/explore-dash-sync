@@ -35,6 +35,16 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
     DataSource<MerchantData>(slackMessenger, debugMode) {
         companion object {
             const val SERVICE_FEE = 150 // 1.5% for CurPay
+
+            /**
+             * PiggyCards' own test brands. The sync reads PiggyCards' production catalogue in
+             * every mode, so these are left out of production databases; testnet keeps them.
+             * 177 is "Piggy Cards test card".
+             */
+            private val TEST_BRAND_IDS = setOf("177")
+
+            internal fun isTestBrandSkipped(mode: OperationMode, brandId: String): Boolean =
+                mode == OperationMode.PRODUCTION && brandId in TEST_BRAND_IDS
         }
     private lateinit var userId: String
     private lateinit var password: String
@@ -242,6 +252,10 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
             logger.info("PiggyCard Merchants: ${brands.size}")
             brands.forEach { brand ->
                 logger.info("brand: $brand")
+                if (isTestBrandSkipped(mode, brand.id)) {
+                    logger.info("  skipping PiggyCards test brand ${brand.name} in $mode")
+                    return@forEach
+                }
                 merchantList.add(brand.name)
                 val giftcardsResponse = try {
                     apiService.getGiftCards(country, brand.id)
