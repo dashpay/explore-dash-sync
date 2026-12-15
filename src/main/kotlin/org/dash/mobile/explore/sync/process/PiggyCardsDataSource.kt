@@ -216,6 +216,13 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
     var inactive = 0
     var invalid = 0
 
+    /**
+     * The online record of each brand whose best card costs more than face value. These
+     * are not emitted with the rest: released wallets that read explore-v4 cannot price
+     * a negative discount, so the sync adds them to v5 only, online only, for testing.
+     */
+    val aboveFaceValueRecords = arrayListOf<MerchantData>()
+
     override fun getRawData(): Flow<MerchantData> = flow {
         val properties = getProperties()
         val country = properties.getProperty("country", "US")
@@ -225,6 +232,7 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
         var locationCount = 0
         val invalidLocations = linkedMapOf<String, Endpoint.Location>()
         val negativeDiscountBrands = arrayListOf<MerchantData>()
+        aboveFaceValueRecords.clear()
 
         try {
             val brands = apiService.getBrands(country)
@@ -295,8 +303,8 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
                         if (merchantData.name.isNullOrEmpty()) {
                             invalid++
                         } else if ((merchantData.savingsPercentage ?: 0) < 0) {
-                            invalid++
                             negativeDiscountBrands.add(merchantData)
+                            aboveFaceValueRecords.add(merchantData.copy(type = "online"))
                         } else {
                             val locations = apiService.getMerchantLocations(brand.id)
                             // add the online entry

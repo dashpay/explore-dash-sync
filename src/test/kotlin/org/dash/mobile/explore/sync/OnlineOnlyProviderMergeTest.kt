@@ -128,6 +128,31 @@ class OnlineOnlyProviderMergeTest {
     }
 
     @Test
+    fun layersPiggyCardsBrandsSoldAboveFaceValueOntoACopy() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val aboveFaceValue = listOf(
+            online("PiggyCards", "pc-orchard", "Orchard Outfitters", -150),
+            online("PiggyCards", "pc-heron", "Heron Arcade", -300)
+        )
+        val result = merger.addOnlineOnlyProvider(base, aboveFaceValue)
+
+        // Joins CTX's merchant with its fee kept, without lowering CTX's discount.
+        val orchard = result.merchants.single { it.name == "Orchard Outfitters" && it.type == "online" }
+        assertEquals(200, orchard.savingsPercentage)
+        val piggy = result.giftCardProviders.single { it.merchantId == orchard.merchantId && it.provider == "PiggyCards" }
+        assertEquals(-150, piggy.savingsPercentage)
+        assertEquals("pc-orchard", piggy.sourceId)
+
+        // A brand nobody else sells becomes its own merchant, fee included.
+        val heron = result.merchants.single { it.name == "Heron Arcade" }
+        assertEquals(-300, heron.savingsPercentage)
+
+        // The v4 result has neither.
+        assertTrue(base.giftCardProviders.none { it.sourceId == "pc-orchard" || it.sourceId == "pc-heron" })
+        assertTrue(base.merchants.none { it.name == "Heron Arcade" })
+    }
+
+    @Test
     fun leavesTheBaseResultUnchanged() {
         val base = merger.combineMerchants(listOf(ctx, piggyCards))
         val merchantsBefore = base.merchants.toList()
