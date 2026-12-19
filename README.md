@@ -169,3 +169,21 @@ data class MerchantData(
 2. Beta version for DashSpend  for DashPay (android) = 11.2.1-2
 3. Production for DashSpend (CTX) for DashPay (android) >= 11.2.2 and Dash Wallet (iOS) >= 8.4 
 4. Production for DashSpend (CTX + PiggyCards)
+5. Production for DashSpend (CTX + PiggyCards + CardsRelay)
+
+Each sync publishes every version listed in `SyncProcessor.DATABASE_VERSIONS`. v4 is still
+written, without CardsRelay, because released wallets read `explore-v4.db` and treat any
+gift card provider they do not recognise as CTX. Only wallets that support CardsRelay should
+switch to `explore-v5.db`.
+
+CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in production and from
+`https://api-staging1.cardsrelay.com` (Dash testnet) on testnet and devnet, using
+`?country=US&currency=USD`. Merchants CardsRelay lists as disabled are published with
+`active = 0` on their `gift_card_providers` row, and on the merchant rows too when only
+CardsRelay sells them; a disabled provider's discount does not raise the merchant's.
+If CardsRelay cannot be reached, the sync publishes v5 with CardsRelay's records from the
+previous run instead, read from that run's locations database (`from_providers`, with the
+fetch time in `source_status`), as long as they are no older than
+`SyncProcessor.MAX_LAST_GOOD_AGE` (3 days). Slack is told either way. With no recent data,
+v5 is not published that run and its last published copy stays in place; v4 is published
+as usual.

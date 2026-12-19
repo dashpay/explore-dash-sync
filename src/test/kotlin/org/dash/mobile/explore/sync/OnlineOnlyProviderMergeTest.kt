@@ -1,0 +1,170 @@
+package org.dash.mobile.explore.sync
+
+import org.dash.mobile.explore.sync.process.data.MerchantData
+import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Test
+
+class OnlineOnlyProviderMergeTest {
+
+    private val merger = MerchantLocationMerger(false)
+
+    private fun online(source: String, id: String, name: String, savings: Int) = MerchantData(
+        merchantId = id,
+        sourceId = id,
+        source = source,
+        name = name,
+        type = "online",
+        address1 = "online",
+        latitude = null,
+        longitude = null,
+        savingsPercentage = savings,
+        redeemType = "barcode",
+        denominationsType = "fixed"
+    )
+
+    private fun physical(source: String, id: String, name: String, lat: Double, lon: Double) = MerchantData(
+        merchantId = id,
+        sourceId = "$id-store",
+        source = source,
+        name = name,
+        type = "physical",
+        address1 = "1 Main St",
+        latitude = lat,
+        longitude = lon,
+        savingsPercentage = 100,
+        redeemType = "barcode",
+        denominationsType = "min-max"
+    )
+
+    // Names are unique to this test: MerchantNameNormalizer is a process-wide singleton.
+    private val ctx = listOf(
+        online("CTX", "ctx-orchard", "Orchard Outfitters", 200),
+        physical("CTX", "ctx-quarry", "Quarry Hardware", 40.0, -75.0)
+    )
+    private val piggyCards = listOf(
+        online("PiggyCards", "pc-lantern", "Lantern Books", 300)
+    )
+    private val cardsRelay = listOf(
+        online("CardsRelay", "cr-orchard-fixed", "Orchard Outfitters", 350),
+        online("CardsRelay", "cr-quarry-fixed", "Quarry Hardware", 150),
+        online("CardsRelay", "cr-mock-pin-fixed", "Mock Pin Thistle", 70)
+    )
+
+    @Test
+    fun attachesToAnExistingOnlineMerchant() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val result = merger.addOnlineOnlyProvider(base, cardsRelay)
+
+        val orchard = result.merchants.single { it.name == "Orchard Outfitters" && it.type == "online" }
+        assertEquals(350, orchard.savingsPercentage)
+
+        val providers = result.giftCardProviders.filter { it.merchantId == orchard.merchantId }
+        assertEquals(setOf("CTX", "CardsRelay"), providers.map { it.provider }.toSet())
+        assertEquals("cr-orchard-fixed", providers.single { it.provider == "CardsRelay" }.sourceId)
+    }
+
+    @Test
+    fun sharesTheIdOfAMerchantKnownOnlyByItsStores() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val result = merger.addOnlineOnlyProvider(base, cardsRelay)
+
+        val store = result.merchants.single { it.name == "Quarry Hardware" && it.type == "physical" }
+        val online = result.merchants.single { it.name == "Quarry Hardware" && it.type == "online" }
+        assertEquals(store.merchantId, online.merchantId)
+
+        val provider = result.giftCardProviders.single { it.provider == "CardsRelay" && it.merchantId == store.merchantId }
+        assertEquals("cr-quarry-fixed", provider.sourceId)
+    }
+
+    @Test
+    fun addsMerchantsOnlyCardsRelaySells() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val result = merger.addOnlineOnlyProvider(base, cardsRelay)
+
+        val mock = result.merchants.single { it.name == "Mock Pin Thistle" }
+        assertEquals("online", mock.type)
+        val provider = result.giftCardProviders.single { it.merchantId == mock.merchantId }
+        assertEquals("CardsRelay", provider.provider)
+        assertEquals("cr-mock-pin-fixed", provider.sourceId)
+    }
+
+    @Test
+    fun marksAnInactiveProviderWithoutAdvertisingItsDiscount() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val disabled = listOf(
+            online("CardsRelay", "cr-lantern-fixed", "Lantern Books", 900).apply { active = false },
+            online("CardsRelay", "cr-kestrel-fixed", "Kestrel Kites", 500).apply { active = false }
+        )
+        val result = merger.addOnlineOnlyProvider(base, disabled)
+
+        // Attached to an existing merchant: the provider is inactive and the merchant
+        // keeps its own discount and stays active.
+        val lantern = result.merchants.single { it.name == "Lantern Books" }
+        assertEquals(300, lantern.savingsPercentage)
+        assertEquals(true, lantern.active)
+        val lanternProviders = result.giftCardProviders.filter { it.merchantId == lantern.merchantId }
+        assertEquals(true, lanternProviders.single { it.provider == "PiggyCards" }.active)
+        assertEquals(false, lanternProviders.single { it.provider == "CardsRelay" }.active)
+
+        // Sold only by CardsRelay: the merchant and its provider are both inactive.
+        val kestrel = result.merchants.single { it.name == "Kestrel Kites" }
+        assertEquals(false, kestrel.active)
+        assertEquals(false, result.giftCardProviders.single { it.merchantId == kestrel.merchantId }.active)
+    }
+
+    @Test
+    fun leavesAnInactiveProvidersDiscountOutWhenMergingCtxAndPiggyCards() {
+        val result = merger.combineMerchants(
+            listOf(
+                listOf(online("CTX", "ctx-wren", "Wren Outfitters", 200)),
+                listOf(online("PiggyCards", "pc-wren", "Wren Outfitters", 900).apply { active = false })
+            )
+        )
+
+        val wren = result.merchants.single { it.name == "Wren Outfitters" && it.type == "online" }
+        assertEquals(200, wren.savingsPercentage)
+    }
+
+    @Test
+    fun layersPiggyCardsBrandsSoldAboveFaceValueOntoACopy() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val aboveFaceValue = listOf(
+            online("PiggyCards", "pc-orchard", "Orchard Outfitters", -150),
+            online("PiggyCards", "pc-heron", "Heron Arcade", -300)
+        )
+        val result = merger.addOnlineOnlyProvider(base, aboveFaceValue)
+
+        // Joins CTX's merchant with its fee kept, without lowering CTX's discount.
+        val orchard = result.merchants.single { it.name == "Orchard Outfitters" && it.type == "online" }
+        assertEquals(200, orchard.savingsPercentage)
+        val piggy = result.giftCardProviders.single { it.merchantId == orchard.merchantId && it.provider == "PiggyCards" }
+        assertEquals(-150, piggy.savingsPercentage)
+        assertEquals("pc-orchard", piggy.sourceId)
+
+        // A brand nobody else sells becomes its own merchant, fee included.
+        val heron = result.merchants.single { it.name == "Heron Arcade" }
+        assertEquals(-300, heron.savingsPercentage)
+
+        // The v4 result has neither.
+        assertTrue(base.giftCardProviders.none { it.sourceId == "pc-orchard" || it.sourceId == "pc-heron" })
+        assertTrue(base.merchants.none { it.name == "Heron Arcade" })
+    }
+
+    @Test
+    fun leavesTheBaseResultUnchanged() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val merchantsBefore = base.merchants.toList()
+        val providersBefore = base.giftCardProviders.toList()
+
+        val result = merger.addOnlineOnlyProvider(base, cardsRelay)
+
+        assertEquals(merchantsBefore, base.merchants)
+        assertEquals(providersBefore, base.giftCardProviders.toList())
+        assertTrue(base.giftCardProviders.none { it.provider == "CardsRelay" })
+        assertNotNull(base.merchants.single { it.name == "Orchard Outfitters" }.savingsPercentage)
+        assertEquals(200, base.merchants.single { it.name == "Orchard Outfitters" }.savingsPercentage)
+        assertEquals(merchantsBefore.size + 2, result.merchants.size)
+    }
+}
