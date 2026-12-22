@@ -175,6 +175,10 @@ class CardsRelayDataSource(
             when {
                 !entry.currency.equals(USD, ignoreCase = true) -> outcomes[id] = "not USD"
                 !isAvailableInUS(entry) -> outcomes[id] = "not available in the US"
+                // Never guessed: 0 would be published as a real offer, and a missing
+                // denominations type breaks gift_card_providers, where it is NOT NULL.
+                entry.savingsPercentage == null -> outcomes[id] = "$INCOMPLETE: no savings"
+                entry.denominationsType.isNullOrBlank() -> outcomes[id] = "$INCOMPLETE: no denominations type"
                 entry.enabled != true -> {
                     outcomes[id] = "disabled"
                     disabled.putIfAbsent(key, MerchantNameNormalizer.normalizeName(rawName))
@@ -182,6 +186,14 @@ class CardsRelayDataSource(
                 }
                 else -> listed.add(key to entry)
             }
+        }
+
+        val incomplete = outcomes.filterValues { it.startsWith(INCOMPLETE) }
+        if (incomplete.isNotEmpty()) {
+            logger.warn("CardsRelay: skipped ${incomplete.size} incomplete products: $incomplete")
+            // Every usable product being incomplete means the API changed, not that CardsRelay
+            // has nothing to sell, so fail and let the sync publish the last good data.
+            check(listed.isNotEmpty()) { "all ${incomplete.size} CardsRelay products are incomplete" }
         }
 
         val negativeDiscounts = arrayListOf<String>()
@@ -298,7 +310,7 @@ class CardsRelayDataSource(
             type = ONLINE_TYPE
             redeemType = entry.redeemType
             // Already signed basis points net of fees, the unit the database uses.
-            savingsPercentage = entry.savingsPercentage ?: 0
+            savingsPercentage = entry.savingsPercentage
             denominationsType = when (entry.denominationsType) {
                 RANGE -> MIN_MAX
                 else -> entry.denominationsType
@@ -389,6 +401,9 @@ $rows
         private const val RANGE = "range"
         private const val FIXED = "fixed"
         private const val INSTANT = "instant"
+
+        /** Outcome of a product left out because CardsRelay sent no value for a field the database needs. */
+        private const val INCOMPLETE = "incomplete"
 
         /** The database's name for a range card, shared with CTX and PiggyCards. */
         private const val MIN_MAX = "min-max"

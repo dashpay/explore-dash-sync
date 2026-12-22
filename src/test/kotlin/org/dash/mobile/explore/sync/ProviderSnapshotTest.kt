@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import java.sql.Connection
 import java.sql.DriverManager
 import java.time.Duration
@@ -128,5 +129,53 @@ class ProviderSnapshotTest {
 
         assertTrue(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(3)), now))
         assertFalse(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(3)).minusSeconds(1), now))
+    }
+
+    private fun locationsDb(name: String, fetchedAt: Instant, vararg records: MerchantData): File {
+        val file = File(dir, name)
+        withConnection(file) { connection ->
+            createFromProviders(connection)
+            ProviderSnapshot.writeRecords(connection, "from_providers", records.toList())
+            ProviderSnapshot.createStatusTable(connection)
+            ProviderSnapshot.writeFetchedAt(connection, mapOf("CardsRelay" to fetchedAt))
+        }
+        return file
+    }
+
+    @Test
+    fun prefersAnEarlierRunTodayOverThePreviousDay() {
+        val now = Instant.now()
+        val today = locationsDb("today.db", now.minusSeconds(3600), cardsRelayRecord.copy(active = false))
+        var previousDayRead = false
+
+        val snapshot = SyncProcessor(OperationMode.TESTNET, offlineMode = true).newestLastGoodData(
+            "CardsRelay",
+            { today },
+            {
+                previousDayRead = true
+                null
+            }
+        )!!
+
+        assertEquals(now.minusSeconds(3600), snapshot.fetchedAt)
+        assertEquals(false, snapshot.records.single().active)
+        assertFalse(previousDayRead)
+    }
+
+    @Test
+    fun usesThePreviousDayWhenTodayHasNoLastGoodData() {
+        val now = Instant.now()
+        val yesterday = now.minus(Duration.ofDays(1))
+        val previous = locationsDb("previous.db", yesterday, cardsRelayRecord)
+        val withoutCardsRelay = locationsDb("without.db", now, ctxRecord)
+        val processor = SyncProcessor(OperationMode.TESTNET, offlineMode = true)
+
+        val unusable = listOf<() -> File?>({ null }, { withoutCardsRelay }, { throw IOException("unreachable") })
+        unusable.forEach { today ->
+            assertEquals(yesterday, processor.newestLastGoodData("CardsRelay", today, { previous })?.fetchedAt)
+        }
+
+        val expired = locationsDb("expired.db", now.minus(Duration.ofDays(4)), cardsRelayRecord)
+        assertNull(processor.newestLastGoodData("CardsRelay", { null }, { expired }))
     }
 }

@@ -5,6 +5,7 @@ import org.dash.mobile.explore.sync.process.CardsRelayDataSource.Endpoint.Catalo
 import org.dash.mobile.explore.sync.slack.SlackMessenger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNull
+import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
@@ -16,7 +17,8 @@ class CardsRelayDataSourceTest {
         mode: String = "fixed",
         preferred: Boolean = false,
         enabled: Boolean = true,
-        savings: Int = 70,
+        savings: Int? = 70,
+        denominations: String? = mode,
         countries: List<String> = listOf("US"),
         currency: String = "USD",
         redeemType: String? = "number",
@@ -35,7 +37,7 @@ class CardsRelayDataSourceTest {
         channel = null,
         enabled = enabled,
         redeemType = redeemType,
-        denominationsType = mode,
+        denominationsType = denominations,
         savingsPercentage = savings,
         delivery = delivery
     )
@@ -178,6 +180,39 @@ class CardsRelayDataSourceTest {
         assertEquals(listOf("dominos"), merchants.mapNotNull { it.merchantId })
         assertEquals(true, merchants.single().active)
         assertTrue(testnet.getReport().disabledMerchants.isEmpty())
+    }
+
+    @Test
+    fun skipsProductsMissingAFieldTheDatabaseNeeds() {
+        val merchants = dataSource.processCatalogue(
+            listOf(
+                entry("no-savings", "No Savings", savings = null),
+                entry("no-denominations", "No Denominations", denominations = null),
+                entry("blank-denominations", "Blank Denominations", denominations = " "),
+                entry("disabled-incomplete", "Disabled Incomplete", enabled = false, savings = null),
+                // The merchant's complete product is published, though the other is a range card.
+                entry("dual-range", "Mock Dual", mode = "range", savings = null),
+                entry("dual-fixed", "Mock Dual", savings = -200)
+            )
+        )
+
+        assertEquals(listOf("dual-fixed"), merchants.map { it.merchantId })
+        assertEquals(-200, merchants.single().savingsPercentage)
+        assertTrue(dataSource.getReport().disabledMerchants.isEmpty())
+    }
+
+    @Test
+    fun failsWhenEveryProductIsIncomplete() {
+        // So the sync falls back to the last good data instead of removing every merchant.
+        assertThrows(IllegalStateException::class.java) {
+            dataSource.processCatalogue(
+                listOf(
+                    entry("a", "A", savings = null),
+                    entry("b", "B", denominations = null),
+                    entry("canada", "Canada Only", countries = listOf("CA"))
+                )
+            )
+        }
     }
 
     @Test

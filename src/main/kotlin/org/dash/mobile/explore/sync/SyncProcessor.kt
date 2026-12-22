@@ -137,16 +137,13 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             // Each version is written, compared and uploaded on its own, so a change that
             // only affects CardsRelay updates v5 and leaves v4 alone. On Cloud Functions /tmp
             // is memory-backed, so each version's files are deleted before the next is written.
-            var anyUploaded = false
             mergedData.versions.forEach { (version, combined) ->
                 val dbFile = createEmptyDB(File(workingDir, "v${version.number}"))
                 logger.info("Writing v${version.number} database (CardsRelay included: ${version.includesCardsRelay})")
                 writeExploreDatabase(dbFile, mergedData.dcgData, combined, mergedData.atmData)
 
                 val dbZipFile = zipFileFor(version, workingDir)
-                if (publishDatabase(version, dbFile, dbZipFile, forceUpload)) {
-                    anyUploaded = true
-                }
+                publishDatabase(version, dbFile, dbZipFile, forceUpload)
                 if (!offlineMode) {
                     dbFile.delete()
                     dbZipFile.delete()
@@ -154,11 +151,10 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
 
             if (!offlineMode) {
-                if (anyUploaded) {
-                    // The locations DB is a diagnostic copy of this run; keep it with the uploads.
-                    val locationsDbChecksum = calculateChecksum(locationsDbFile)
-                    gcManager.uploadObject(locationsDbFile, Calendar.getInstance().timeInMillis, locationsDbChecksum)
-                }
+                // Uploaded even when no version changed: it holds the last good data, and when
+                // that was fetched, for a later run in which CardsRelay cannot be reached.
+                val locationsDbChecksum = calculateChecksum(locationsDbFile)
+                gcManager.uploadObject(locationsDbFile, Calendar.getInstance().timeInMillis, locationsDbChecksum)
                 gcManager.deleteLockFile()
             }
 
@@ -177,15 +173,15 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
     /**
      * Zips [dbFile] as the published file for [version] and uploads it if it differs
-     * from what is already published (or [forceUpload] is set). Returns whether it
-     * was uploaded. In offline mode the zip is only written locally.
+     * from what is already published (or [forceUpload] is set). In offline mode the
+     * zip is only written locally.
      */
     private suspend fun publishDatabase(
         version: DatabaseVersion,
         dbFile: File,
         dbZipFile: File,
         forceUpload: Boolean
-    ): Boolean {
+    ) {
         val label = "v${version.number}"
         val dbFileChecksum = calculateChecksum(dbFile)
         logger.debug("$label DB file checksum $dbFileChecksum")
@@ -195,7 +191,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             val timestamp = Calendar.getInstance().timeInMillis
             compress(dbFile, dbZipFile, dbFileChecksum.toCharArray(), timestamp, dbFileChecksum)
             logger.notice("Offline mode: created ${dbZipFile.absolutePath}")
-            return false
+            return
         }
 
         val remoteChecksum = gcManager.remoteChecksum(dbZipFile)
@@ -203,7 +199,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         if (!changesDetected && !forceUpload) {
             logger.notice("$label: no changes were detected, updating canceled")
             slackMessenger.postSlackMessage("$label: no changes detected, updating canceled")
-            return false
+            return
         }
 
         if (changesDetected) {
@@ -225,7 +221,6 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
         throwIfCanceled()
         gcManager.uploadObject(dbZipFile, timestamp, dbFileChecksum)
-        return true
     }
 
     /** The published zip for [version]; GCManager uploads it as the matching .db object. */
@@ -274,8 +269,8 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             fetchedAt["PiggyCards"] = now
         }
 
-        // The previous run's locations database: the baseline for the new and removed
-        // merchant report, and the last good data of a provider that fails this run.
+        // The locations database from before today: the baseline for the new and removed
+        // merchant report, and last good data for a provider that fails this run.
         val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
 
         // CardsRelay feeds only v5, so a CardsRelay failure must not stop v4 being published.
@@ -291,9 +286,14 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             null
         }
         // When CardsRelay fails, its records from an earlier run are published instead, so
-        // v5 still gets this run's CTX and PiggyCards data.
+        // v5 still gets this run's CTX and PiggyCards data. A run earlier today is newer
+        // than the report's baseline, so it is tried first.
         val cardsRelayLastGood = if (cardsRelayFresh == null) {
-            lastGoodData(previousLocationsFile, CardsRelayDataSource.SOURCE)
+            newestLastGoodData(
+                CardsRelayDataSource.SOURCE,
+                { if (!offlineMode) gcManager.downloadTodaysLocationsDb() else null },
+                { previousLocationsFile }
+            )
         } else {
             null
         }
@@ -431,9 +431,26 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
     }
 
     /**
-     * [source]'s records from the previous run's locations database, if it has any that
-     * are no older than [MAX_LAST_GOOD_AGE]. Never throws: a missing fallback must not
-     * fail the run.
+     * [source]'s last good data from the first of [locationsFiles], newest first, that has
+     * any. A later file is only fetched when the ones before it had none. Never throws: a
+     * missing fallback must not fail the run.
+     */
+    internal fun newestLastGoodData(
+        source: String,
+        vararg locationsFiles: () -> File?
+    ): ProviderSnapshot.Snapshot? = locationsFiles.asSequence().mapNotNull { locationsFile ->
+        val file = try {
+            locationsFile()
+        } catch (ex: Exception) {
+            logger.warn("$source: could not download a locations database to fall back on: ${ex.message}")
+            null
+        }
+        lastGoodData(file, source)
+    }.firstOrNull()
+
+    /**
+     * [source]'s records from an earlier run's locations database, if it has any that
+     * are no older than [MAX_LAST_GOOD_AGE]. Never throws, as above.
      */
     private fun lastGoodData(previousLocationsFile: File?, source: String): ProviderSnapshot.Snapshot? {
         if (previousLocationsFile == null) {

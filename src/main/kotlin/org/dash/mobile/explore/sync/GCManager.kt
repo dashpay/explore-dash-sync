@@ -104,6 +104,17 @@ class GCManager(private val mode: OperationMode) {
         logger.info(".lock file deleted")
     }
 
+    /** The locations DB an earlier run uploaded today, or null if there is none. */
+    @Throws(IOException::class)
+    fun downloadTodaysLocationsDb(targetDirectory: File = File(".")): File? {
+        val fileName = "locations-$mode-${LocalDate.now()}.db"
+        val blob = gcStorage.get(GCS_BUCKET_NAME, "explore/$fileName") ?: return null
+        val targetFile = File(targetDirectory, "tmp-$fileName")
+        blob.downloadTo(targetFile.toPath())
+        logger.info("Downloaded ${blob.name} to ${targetFile.absolutePath}")
+        return targetFile
+    }
+
     /** get the most recent locations DB from the cloud, but not one that was made today */
     @Throws(IOException::class)
     fun downloadMostRecentLocationsDb(targetDirectory: File = File(".")): File? {
