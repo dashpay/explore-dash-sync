@@ -19,6 +19,11 @@ class MerchantLocationMerger(private val debug: Boolean) {
 
     companion object {
         private const val ONLINE_TYPE = "online"
+        private const val UNKNOWN_TERRITORY = "Unknown"
+        private val NOT_ALPHANUMERIC = Regex("[^\\p{L}\\p{N}]+")
+
+        // "4719", "9165-D", "58A" and Hawaii's "91-3575", but not "6th" of "6th Ave"
+        private val STREET_NUMBER = Regex("^\\s*(\\d+(?:-\\d+)?)[A-Za-z]?\\b")
     }
 
     data class CoordinateMatch(
@@ -187,33 +192,36 @@ class MerchantLocationMerger(private val debug: Boolean) {
     }
 
     /**
-     * Collapses records the wallet would show as one pin or list entry: same merchant,
-     * same normalized name, same type and the same coordinates to 4 decimal places
-     * (about 11 m). Online records carry no coordinates, so a merchant keeps one.
+     * Collapses repeats of one store: same merchant, same normalized name, same type,
+     * the same coordinates to 4 decimal places (about 11 m) and no sign in the addresses
+     * that they are different stores (see [isSameStore]). Online records carry no
+     * coordinates, so a merchant keeps one.
      *
      * These come from the sources themselves (CTX /locations returns some location ids
      * more than once, and lists some storefronts under two ids; PiggyCards repeats some
      * storefronts) and from CTX and PiggyCards records for one storefront that the
      * matcher missed, usually because the CTX record has no street address.
      *
-     * The first record of each group is kept, so a matched ("merged") record wins over
-     * a repeat of its CTX record. It takes the best savings in the group and, when it
-     * has no street address, the address of the first record that has one.
+     * The first record of each store is kept, so a matched ("merged") record wins over
+     * a repeat of its CTX record. See [absorbDuplicate] for what it takes from the rest.
      *
      * Gift card providers are untouched: they are keyed by merchantId and built from
      * every record, and since merchantId is part of the key, every merchantId still
      * has at least one record.
      */
     internal fun collapseDuplicateLocations(merchants: List<MerchantData>): List<MerchantData> {
-        val kept = linkedMapOf<String, MerchantData>()
+        val kept = ArrayList<MerchantData>(merchants.size)
+        // Positions in kept of the stores at each place; nearly always just one.
+        val storesByPlace = hashMapOf<String, MutableList<Int>>()
         val droppedBySource = sortedMapOf<String, Int>()
         merchants.forEach { merchant ->
-            val key = locationKey(merchant)
-            val existing = kept[key]
-            if (existing == null) {
-                kept[key] = merchant
+            val stores = storesByPlace.getOrPut(locationKey(merchant)) { ArrayList(1) }
+            val index = stores.firstOrNull { isSameStore(kept[it], merchant) }
+            if (index == null) {
+                stores.add(kept.size)
+                kept.add(merchant)
             } else {
-                kept[key] = absorbDuplicate(existing, merchant)
+                kept[index] = absorbDuplicate(kept[index], merchant)
                 val source = merchant.source ?: "unknown"
                 droppedBySource[source] = (droppedBySource[source] ?: 0) + 1
             }
@@ -221,7 +229,14 @@ class MerchantLocationMerger(private val debug: Boolean) {
         if (droppedBySource.isNotEmpty()) {
             logger.info("collapsed duplicate locations, dropped by source: {}", droppedBySource)
         }
-        return kept.values.toList()
+        val sharedPlaces = storesByPlace.values.filter { it.size > 1 }
+        if (sharedPlaces.isNotEmpty()) {
+            logger.info(
+                "kept {} separate stores that share coordinates at {} places",
+                sharedPlaces.sumOf { it.size }, sharedPlaces.size
+            )
+        }
+        return kept
     }
 
     private fun locationKey(merchant: MerchantData): String {
@@ -231,23 +246,76 @@ class MerchantLocationMerger(private val debug: Boolean) {
         return "${merchant.merchantId}|$name|$lat|$lon|${merchant.type}"
     }
 
-    private fun absorbDuplicate(kept: MerchantData, duplicate: MerchantData): MerchantData {
-        val savings = max(kept.savingsPercentage ?: 0, duplicate.savingsPercentage ?: 0)
-        val takeAddress = kept.address1.isNullOrBlank() && !duplicate.address1.isNullOrBlank()
-        return when {
-            takeAddress -> kept.copy(
-                savingsPercentage = savings,
-                address1 = duplicate.address1,
-                address2 = duplicate.address2,
-                address3 = duplicate.address3,
-                address4 = duplicate.address4,
-                city = duplicate.city?.takeUnless { it.isBlank() } ?: kept.city,
-                territory = duplicate.territory?.takeUnless { it.isBlank() } ?: kept.territory,
-                phone = kept.phone?.takeUnless { it.isBlank() } ?: duplicate.phone
-            )
-            savings != kept.savingsPercentage -> kept.copy(savingsPercentage = savings)
-            else -> kept
+    /**
+     * Whether two records with the same [locationKey] are one store. The coordinates are
+     * not proof: sources give the stores of a mall, neighbouring stores of one brand, or
+     * a whole city the same point, and 0,0 when they have none. Stores are kept apart
+     * when in doubt, since an extra pin is better than a missing store:
+     *
+     *  - without a real position, only the same address and city is the same store;
+     *  - two street numbers must be equal. The rest of the street is not compared, as it
+     *    is spelled in many ways ("N Main St" and "North Main Street");
+     *  - otherwise two different addresses from one source are two stores ("Terminal C,
+     *    Space 86" and "Terminal C, Space B-50"), but from two sources they are one
+     *    ("The Home Depot #6302" and "4555 Overseas Highway").
+     */
+    private fun isSameStore(kept: MerchantData, other: MerchantData): Boolean {
+        if (kept.type == ONLINE_TYPE) return true
+
+        val address = comparableText(kept.address1)
+        val otherAddress = comparableText(other.address1)
+        if (!hasPosition(kept) || !hasPosition(other)) {
+            return address == otherAddress && comparableText(kept.city) == comparableText(other.city)
         }
+        if (address.isEmpty() || otherAddress.isEmpty() || address == otherAddress) return true
+
+        val number = streetNumber(kept.address1)
+        val otherNumber = streetNumber(other.address1)
+        return if (number != null && otherNumber != null) {
+            number == otherNumber
+        } else {
+            kept.source != other.source
+        }
+    }
+
+    private fun hasPosition(merchant: MerchantData): Boolean {
+        val latitude = merchant.latitude ?: return false
+        val longitude = merchant.longitude ?: return false
+        return latitude != 0.0 || longitude != 0.0
+    }
+
+    private fun comparableText(text: String?): String =
+        text.orEmpty().lowercase(Locale.US).replace(NOT_ALPHANUMERIC, " ").trim()
+
+    private fun streetNumber(address: String?): String? =
+        STREET_NUMBER.find(address.orEmpty())?.groupValues?.get(1)
+
+    /**
+     * [kept] with what a repeat of it, [duplicate], knows better: the best savings among
+     * the active records, and a street address when [kept] has none. A store that either
+     * record can sell stays active.
+     */
+    private fun absorbDuplicate(kept: MerchantData, duplicate: MerchantData): MerchantData {
+        val result = kept.copy(
+            active = if (duplicate.active == true) true else kept.active,
+            savingsPercentage = bestSavings(kept, duplicate)
+        )
+        val takeAddress = streetNumber(kept.address1) == null && streetNumber(duplicate.address1) != null ||
+            kept.address1.isNullOrBlank() && !duplicate.address1.isNullOrBlank()
+        if (!takeAddress) return result
+
+        // A record without a known state was not parsed properly, so its city is not
+        // reliable either ("Ste B-1").
+        val takeCity = !duplicate.territory.isNullOrBlank() && duplicate.territory != UNKNOWN_TERRITORY
+        return result.copy(
+            address1 = duplicate.address1,
+            address2 = duplicate.address2,
+            address3 = duplicate.address3,
+            address4 = duplicate.address4,
+            city = duplicate.city?.takeIf { takeCity && it.isNotBlank() } ?: kept.city,
+            territory = if (takeCity) duplicate.territory else kept.territory,
+            phone = kept.phone?.takeUnless { it.isBlank() } ?: duplicate.phone
+        )
     }
 
     /**

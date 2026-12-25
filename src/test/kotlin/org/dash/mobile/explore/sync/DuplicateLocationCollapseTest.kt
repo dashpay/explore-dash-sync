@@ -17,7 +17,10 @@ class DuplicateLocationCollapseTest {
         lat: Double,
         lon: Double,
         address: String = "1 Main St",
-        savings: Int = 100
+        savings: Int = 100,
+        city: String = "Springfield",
+        territory: String = "Illinois",
+        active: Boolean = true
     ) = MerchantData(
         merchantId = merchantId,
         sourceId = sourceId,
@@ -25,7 +28,9 @@ class DuplicateLocationCollapseTest {
         name = name,
         type = "physical",
         address1 = address,
-        city = "Springfield",
+        city = city,
+        territory = territory,
+        active = active,
         latitude = lat,
         longitude = lon,
         savingsPercentage = savings,
@@ -112,5 +117,106 @@ class DuplicateLocationCollapseTest {
         )
 
         assertEquals(records, merger.collapseDuplicateLocations(records))
+    }
+
+    // Addresses below are real CTX and PiggyCards ones.
+    @Test
+    fun neighbouringStoresWithOnePointAreKept() {
+        val records = listOf(
+            store("CTX", "m-tern", "t1", "Tern Stores", 34.1405, -117.9994, "735 E Huntington Dr"),
+            store("CTX", "m-tern", "t2", "Tern Stores", 34.1405, -117.9994, "737 E Huntington Dr"),
+            // Hawaii's numbers start with a district
+            store("CTX", "m-tern", "t3", "Tern Stores", 21.3595, -158.0477, "91-3575 Kauluakoko St"),
+            store("CTX", "m-tern", "t4", "Tern Stores", 21.3595, -158.0477, "91-1001 Kauluakoko St"),
+            // no street number: one source would not describe one store in two ways
+            store("PiggyCards", "m-tern", "5", "Tern Stores", 40.6961, -74.1770, "Terminal C, Space 86"),
+            store("PiggyCards", "m-tern", "5", "Tern Stores", 40.6961, -74.1770, "Terminal C, Space B-50"),
+            // "6th" is a street name, not a number that differs from 40
+            store("PiggyCards", "m-tern", "5", "Tern Stores", 32.7197, -117.1595, "6th Ave & Main"),
+            store("PiggyCards", "m-tern", "5", "Tern Stores", 32.7197, -117.1595, "40 Main St")
+        )
+
+        assertEquals(records, merger.collapseDuplicateLocations(records))
+        // and a repeat of each still finds its own store
+        assertEquals(records, merger.collapseDuplicateLocations(records + records.reversed()))
+    }
+
+    @Test
+    fun spellingsOfOneAddressCollapse() {
+        listOf(
+            "6170 West Grand Ave" to "6170 W. Grand Avenue",
+            "9165-D Roosevelt Highway" to "9165-D Roosevelt Hwy Ste D",
+            "1350 6th Ave Ste 185" to "1350 Sixth Ave Ste 185 Ste 185",
+            "607 REISTERSTOWN RD" to "607 Reisterstown Rd Ste A",
+            "I-90 Service Area, 3E" to "I-90 SERVICE AREA 3E"
+        ).forEach { (first, second) ->
+            val records = listOf(
+                store("CTX", "m-siskin", "s1", "Siskin Cafe", 42.3899, -87.9593, first),
+                store("CTX", "m-siskin", "s2", "Siskin Cafe", 42.3899, -87.9593, second)
+            )
+            assertEquals(listOf(records[0]), merger.collapseDuplicateLocations(records), "$first / $second")
+        }
+    }
+
+    @Test
+    fun storesWithoutAPositionCollapseOnlyWhenTheAddressIsTheSame() {
+        val omaha = store("PiggyCards", "m-plover", "9", "Plover Coffee", 0.0, 0.0, "12500 K Plaza", city = "Omaha")
+        val papillion = omaha.copy(address1 = "11650 S 73rd St", city = "Papillion")
+        val sameStreetElsewhere = omaha.copy(city = "Lincoln")
+        val noAddress = omaha.copy(address1 = "")
+        val records = listOf(omaha, papillion, sameStreetElsewhere, noAddress)
+
+        assertEquals(records, merger.collapseDuplicateLocations(records + omaha.copy()))
+
+        val unknown = records.map { it.copy(latitude = null, longitude = null) }
+        assertEquals(unknown, merger.collapseDuplicateLocations(unknown + unknown[1].copy()))
+    }
+
+    @Test
+    fun storeNameInPlaceOfAnAddressTakesTheStreetAddress() {
+        val ctx = store(
+            "CTX", "m-petrel", "p1", "Petrel Tools", 24.7133, -81.0832, "The Petrel Tools #6302",
+            city = "Marathon", territory = "Florida"
+        )
+        val piggyCards = store(
+            "PiggyCards", "m-petrel", "12", "Petrel Tools", 24.7133, -81.0832, "4555 Overseas Highway",
+            city = "Marathon", territory = "Florida"
+        )
+
+        assertEquals(
+            listOf(ctx.copy(address1 = "4555 Overseas Highway")),
+            merger.collapseDuplicateLocations(listOf(ctx, piggyCards))
+        )
+        // a street address is never replaced by a store name
+        assertEquals(
+            listOf(piggyCards),
+            merger.collapseDuplicateLocations(listOf(piggyCards, ctx))
+        )
+    }
+
+    @Test
+    fun badlyParsedCityDoesNotReplaceAKnownOne() {
+        val ctx = store("CTX", "m-dunlin", "d1", "Dunlin Pizza", 39.5062, -119.8050, "", city = "Reno", territory = "Nevada")
+        val piggyCards = store(
+            "PiggyCards", "m-dunlin", "45", "Dunlin Pizza", 39.5062, -119.8050, "83 W Plumb Lane",
+            city = "Lakeside Dr", territory = "Unknown"
+        )
+
+        assertEquals(
+            listOf(ctx.copy(address1 = "83 W Plumb Lane")),
+            merger.collapseDuplicateLocations(listOf(ctx, piggyCards))
+        )
+    }
+
+    @Test
+    fun inactiveRecordNeitherSetsTheDiscountNorHidesTheStore() {
+        val active = store("CTX", "m-godwit", "g1", "Godwit Books", 41.25, -96.0, savings = 100)
+        val inactive = store("PiggyCards", "m-godwit", "8", "Godwit Books", 41.25, -96.0, savings = 900, active = false)
+
+        assertEquals(listOf(active), merger.collapseDuplicateLocations(listOf(active, inactive)))
+        assertEquals(
+            listOf(inactive.copy(active = true, savingsPercentage = 100)),
+            merger.collapseDuplicateLocations(listOf(inactive, active))
+        )
     }
 }
