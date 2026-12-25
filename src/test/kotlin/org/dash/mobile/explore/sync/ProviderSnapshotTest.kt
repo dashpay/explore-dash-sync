@@ -1,6 +1,8 @@
 package org.dash.mobile.explore.sync
 
+import org.dash.mobile.explore.sync.process.CardsRelayDataSource
 import org.dash.mobile.explore.sync.process.data.MerchantData
+import org.dash.mobile.explore.sync.slack.SlackMessenger
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -20,6 +22,8 @@ class ProviderSnapshotTest {
     lateinit var dir: File
 
     private val cardsRelayRecord = MerchantData(
+        deeplink = null,
+        coverImage = null,
         merchantId = "6f1c0a52-fixed",
         active = true,
         name = "Mock Premium",
@@ -78,6 +82,39 @@ class ProviderSnapshotTest {
 
         assertEquals(listOf(cardsRelayRecord), snapshot.records)
         assertEquals(fetchedAt, snapshot.fetchedAt)
+    }
+
+    @Test
+    fun publishesTheSameRecordsAsAFreshCatalogue() {
+        val fresh = CardsRelayDataSource(SlackMessenger(), OperationMode.TESTNET, false).processCatalogue(
+            listOf(
+                CardsRelayDataSource.Endpoint.CatalogEntry(
+                    id = "6f1c0a52-range",
+                    name = "Mock Premium",
+                    displayName = null,
+                    mode = "range",
+                    preferred = null,
+                    cardsRelayMerchantId = null,
+                    logoUrl = "https://example.com/logo.png",
+                    website = null,
+                    countries = listOf("US"),
+                    currency = "USD",
+                    channel = null,
+                    enabled = true,
+                    redeemType = null,
+                    denominationsType = "range",
+                    savingsPercentage = -150,
+                    delivery = null
+                )
+            )
+        )
+
+        val snapshot = ProviderSnapshot.load(
+            locationsDb("fresh.db", Instant.now(), *fresh.toTypedArray()),
+            "CardsRelay"
+        )!!
+
+        assertEquals(fresh, snapshot.records)
     }
 
     @Test

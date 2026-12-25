@@ -128,6 +128,10 @@ internal object ProviderSnapshot {
                 while (rows.next()) {
                     records.add(
                         MerchantData(
+                            // Not stored. Null, as a fresh CardsRelay record has them, not
+                            // the "" default, which would change the published checksum.
+                            deeplink = null,
+                            coverImage = null,
                             merchantId = rows.getString("merchantId"),
                             active = rows.getInt("active") == 1,
                             name = rows.getString("name"),

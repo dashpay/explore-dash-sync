@@ -1,5 +1,6 @@
 package org.dash.mobile.explore.sync
 
+import org.dash.mobile.explore.sync.process.MerchantNameNormalizer
 import org.dash.mobile.explore.sync.process.data.MerchantData
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -150,6 +151,27 @@ class OnlineOnlyProviderMergeTest {
         // The v4 result has neither.
         assertTrue(base.giftCardProviders.none { it.sourceId == "pc-orchard" || it.sourceId == "pc-heron" })
         assertTrue(base.merchants.none { it.name == "Heron Arcade" })
+    }
+
+    @Test
+    fun anEarlierSyncsCardsRelayMerchantDoesNotChangeALaterV4() {
+        fun branded(source: String, id: String, name: String) =
+            online(source, id, name, 100).copy(logoLocation = "https://example.com/$id.png")
+
+        // Only CardsRelay sells it in the first sync; CTX lists it by the next one.
+        merger.addOnlineOnlyProvider(
+            merger.combineMerchants(listOf(ctx, piggyCards)),
+            listOf(branded("CardsRelay", "cr-puffin", "Puffin Pantry"))
+        )
+        MerchantNameNormalizer.clear()
+        val v4 = merger.combineMerchants(
+            listOf(listOf(branded("CTX", "ctx-puffin", "PUFFIN PANTRY")), piggyCards)
+        )
+
+        val puffin = v4.merchants.single { it.source == "CTX" }
+        assertEquals("PUFFIN PANTRY", puffin.name)
+        assertEquals("ctx-puffin", puffin.merchantId)
+        assertEquals("https://example.com/ctx-puffin.png", puffin.logoLocation)
     }
 
     @Test

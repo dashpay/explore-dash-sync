@@ -191,10 +191,11 @@ class CardsRelayDataSource(
         val incomplete = outcomes.filterValues { it.startsWith(INCOMPLETE) }
         if (incomplete.isNotEmpty()) {
             logger.warn("CardsRelay: skipped ${incomplete.size} incomplete products: $incomplete")
-            // Every usable product being incomplete means the API changed, not that CardsRelay
-            // has nothing to sell, so fail and let the sync publish the last good data.
-            check(listed.isNotEmpty()) { "all ${incomplete.size} CardsRelay products are incomplete" }
         }
+        // An empty catalogue, or one with nothing usable, means the API changed or is broken,
+        // not that CardsRelay has nothing to sell (disabled merchants are listed too), so fail
+        // and let the sync publish the last good data.
+        check(listed.isNotEmpty()) { "none of the ${catalogue.size} CardsRelay catalogue entries can be published" }
 
         val negativeDiscounts = arrayListOf<String>()
         val merchants = arrayListOf<MerchantData>()

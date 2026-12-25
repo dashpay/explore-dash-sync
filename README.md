@@ -182,8 +182,8 @@ CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in productio
 `active = 0` on their `gift_card_providers` row, and on the merchant rows too when only
 CardsRelay sells them; a disabled provider's discount does not raise the merchant's.
 Products without a `savingsPercentage` or `denominationsType` are skipped.
-If CardsRelay cannot be reached, the sync publishes v5 with CardsRelay's records from the
-latest earlier run instead (one earlier today included), read from that run's locations
+If CardsRelay cannot be reached, or its catalogue has nothing to publish, the sync
+publishes v5 with CardsRelay's records from the latest earlier run instead (one earlier today included), read from that run's locations
 database (`from_providers`, with the fetch time in `source_status`), which every run uploads
 even when no version changed. The records are used as long as they are no older than
 `SyncProcessor.MAX_LAST_GOOD_AGE` (3 days). Slack is told either way. With no recent data,

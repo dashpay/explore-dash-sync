@@ -16,6 +16,17 @@ object MerchantNameNormalizer {
     )
 
 
+    /**
+     * Forgets every name, logo and id added so far. Called at the start of each sync: a warm
+     * Cloud Functions instance runs several, and what an earlier one added (another mode's
+     * merchants, or ones published only in v5) must not decide what this one publishes.
+     */
+    fun clear() {
+        names.clear()
+        logos.clear()
+        merchantIds.clear()
+    }
+
     /** The key for a name is lower case with no ' */
     private fun getKey(merchantName: String): String {
         val name = manualNames[merchantName] ?: merchantName

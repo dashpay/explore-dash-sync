@@ -216,6 +216,18 @@ class CardsRelayDataSourceTest {
     }
 
     @Test
+    fun failsWhenTheCatalogueHasNothingToPublish() {
+        val unusable = listOf(
+            emptyList(),
+            listOf(entry("", "No Id"), entry("no-name", "")),
+            listOf(entry("canada", "Canada Only", countries = listOf("CA")))
+        )
+        unusable.forEach { entries ->
+            assertThrows(IllegalStateException::class.java) { dataSource.processCatalogue(entries) }
+        }
+    }
+
+    @Test
     fun eachModeUsesItsOwnServer() {
         assertEquals(
             "https://api.cardsrelay.com/",

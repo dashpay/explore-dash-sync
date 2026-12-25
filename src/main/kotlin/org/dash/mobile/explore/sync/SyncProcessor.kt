@@ -132,7 +132,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
 
             val locationsDbFile = createLocationsDB(workingDir)
-            val mergedData = importData(locationsDbFile)
+            val mergedData = importData(workingDir, locationsDbFile)
 
             // Each version is written, compared and uploaded on its own, so a change that
             // only affects CardsRelay updates v5 and leaves v4 alone. On Cloud Functions /tmp
@@ -256,7 +256,8 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
      * own subdirectory of the working directory so every zip still holds explore.db.
      */
     @Throws(SQLException::class)
-    private suspend fun importData(locationsDbFile: File): MergedData {
+    private suspend fun importData(workingDir: File, locationsDbFile: File): MergedData {
+        MerchantNameNormalizer.clear()
         val ctxDataSource = CTXSpendDataSource(slackMessenger, mode, debug)
         val ctxData = ctxDataSource.getDataList()
         val ctxReport = ctxDataSource.getReport()
@@ -271,7 +272,8 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
         // The locations database from before today: the baseline for the new and removed
         // merchant report, and last good data for a provider that fails this run.
-        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
+        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb(workingDir) else null
+        var todaysLocationsFile: File? = null
 
         // CardsRelay feeds only v5, so a CardsRelay failure must not stop v4 being published.
         val cardsRelayDataSource = CardsRelayDataSource(slackMessenger, mode, debug)
@@ -291,7 +293,10 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val cardsRelayLastGood = if (cardsRelayFresh == null) {
             newestLastGoodData(
                 CardsRelayDataSource.SOURCE,
-                { if (!offlineMode) gcManager.downloadTodaysLocationsDb() else null },
+                {
+                    if (!offlineMode) todaysLocationsFile = gcManager.downloadTodaysLocationsDb(workingDir)
+                    todaysLocationsFile
+                },
                 { previousLocationsFile }
             )
         } else {
@@ -406,6 +411,10 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
                 }
             }
         }
+
+        // Both have been read, and on Cloud Functions the working directory is memory-backed.
+        previousLocationsFile?.delete()
+        todaysLocationsFile?.delete()
 
         // Process locations database
         val locationsDbConnection = DriverManager.getConnection("jdbc:sqlite:${locationsDbFile.path}")
