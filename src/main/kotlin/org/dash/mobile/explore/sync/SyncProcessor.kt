@@ -1,9 +1,8 @@
 package org.dash.mobile.explore.sync
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flattenConcat
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.asFlow
@@ -14,6 +13,7 @@ import net.lingala.zip4j.model.enums.EncryptionMethod
 import org.dash.mobile.explore.sync.process.CoinAtmRadarDataSource
 import org.dash.mobile.explore.sync.process.DCGDataSource
 import org.dash.mobile.explore.sync.process.CTXSpendDataSource
+import org.dash.mobile.explore.sync.process.CardsRelayDataSource
 import org.dash.mobile.explore.sync.process.MerchantNameNormalizer
 import org.dash.mobile.explore.sync.process.PiggyCardsDataSource
 import org.dash.mobile.explore.sync.process.data.AtmLocation
@@ -32,21 +32,60 @@ import java.sql.DriverManager
 import java.sql.PreparedStatement
 import java.sql.SQLException
 import java.text.SimpleDateFormat
+import java.time.Duration
+import java.time.Instant
 import java.util.*
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CheckedInputStream
 
+/**
+ * One published explore database. The wallet hard-codes the version it downloads
+ * (explore/explore-v4.db), so a source that released wallets cannot handle goes only
+ * into a newer version, and the older version keeps being published without it.
+ */
+data class DatabaseVersion(val number: Int, val includesCardsRelay: Boolean)
+
 @FlowPreview
 class SyncProcessor(private val mode: OperationMode, private val debug: Boolean = false, private val offlineMode: Boolean = false) {
     companion object {
-        const val CURRENT_VERSION = 4
+        /**
+         * Every sync writes all of these. Released wallets map any provider they do not
+         * know to CTX, so CardsRelay merchants must stay out of v4 until those wallets
+         * are retired.
+         */
+        val DATABASE_VERSIONS = listOf(
+            DatabaseVersion(4, includesCardsRelay = false),
+            DatabaseVersion(5, includesCardsRelay = true)
+        )
         const val BUILD = 9
+
+        /**
+         * The merged data each version gets. Every version is published on every run: when
+         * CardsRelay has no recent data, v5 goes out without it, so that its CTX and
+         * PiggyCards data does not go stale too.
+         */
+        internal fun <T> dataByVersion(
+            withoutCardsRelay: T,
+            withCardsRelay: T
+        ): Map<DatabaseVersion, T> = DATABASE_VERSIONS
+            .associateWith { if (it.includesCardsRelay) withCardsRelay else withoutCardsRelay }
 
         // Prevents two concurrent invocations in the same JVM (Cloud Function container)
         // from racing on /tmp files (e.g. SQLITE_READONLY_DBMOVED when one deletes
         // /tmp/explore.db while the other holds an open JDBC connection).
         private val isRunning = AtomicBoolean(false)
+
+        /**
+         * How old a provider's last good data may be and still be published when the
+         * provider cannot be reached. The sync runs every 14 days, so this allows the previous
+         * run's data and a day's leeway, but not data from the run before that. If the
+         * schedule gets longer, this has to as well, or the fallback never applies.
+         */
+        val MAX_LAST_GOOD_AGE: Duration = Duration.ofDays(15)
+
+        internal fun isRecentEnough(fetchedAt: Instant, now: Instant): Boolean =
+            Duration.between(fetchedAt, now) <= MAX_LAST_GOOD_AGE
 
     }
 
@@ -54,7 +93,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
     private val slackMessenger = SlackMessenger()
 
-    private lateinit var dbFile: File
+    private val versionsLabel = DATABASE_VERSIONS.joinToString(", ") { "v${it.number}" }
 
     private val gcManager by lazy {
         GCManager(mode)
@@ -72,7 +111,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             return
         }
 
-        slackMessenger.postSlackMessage("### Sync started for v$CURRENT_VERSION ($BUILD) ### - $mode", logger)
+        slackMessenger.postSlackMessage("### Sync started for $versionsLabel ($BUILD) ### - $mode", logger)
 
         if (offlineMode) {
             logger.notice("Offline mode: skipping all Google Cloud Storage operations")
@@ -91,61 +130,30 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
                 gcManager.createLockFile(mode.name)
             }
 
-            dbFile = createEmptyDB(workingDir)
             val locationsDbFile = createLocationsDB(workingDir)
-            importData(dbFile, locationsDbFile)
+            val mergedData = importData(workingDir, locationsDbFile)
 
-            val dbFileChecksum = calculateChecksum(dbFile)
-            logger.debug("DB file checksum $dbFileChecksum")
+            // Each version is written, compared and uploaded on its own, so a change that
+            // only affects CardsRelay updates v5 and leaves v4 alone. On Cloud Functions /tmp
+            // is memory-backed, so each version's files are deleted before the next is written.
+            mergedData.versions.forEach { (version, combined) ->
+                val dbFile = createEmptyDB(File(workingDir, "v${version.number}"))
+                logger.info("Writing v${version.number} database (CardsRelay included: ${version.includesCardsRelay})")
+                writeExploreDatabase(dbFile, mergedData.dcgData, combined, mergedData.atmData)
 
-            val dbZipFileName = when (mode) {
-                OperationMode.PRODUCTION -> "${dbFile.nameWithoutExtension}-v$CURRENT_VERSION.zip"
-                OperationMode.TESTNET -> "${dbFile.nameWithoutExtension}-v$CURRENT_VERSION-testnet.zip"
-                OperationMode.DEVNET -> "${dbFile.nameWithoutExtension}-v$CURRENT_VERSION-devnet.zip"
+                val dbZipFile = zipFileFor(version, workingDir)
+                publishDatabase(version, dbFile, dbZipFile, forceUpload)
+                if (!offlineMode) {
+                    dbFile.delete()
+                    dbZipFile.delete()
+                }
             }
 
-            val dbZipFile = File(workingDir, dbZipFileName)
-
-            if (offlineMode) {
-                // Offline mode: still produce the zip locally, just skip remote checksum and uploads
-                val timestamp = Calendar.getInstance().timeInMillis
-                val password = dbFileChecksum.toCharArray()
-                compress(dbFile, dbZipFile, password, timestamp, dbFileChecksum)
-                logger.notice("Offline mode: created ${dbZipFile.absolutePath}")
-            } else {
-                val remoteChecksum = gcManager.remoteChecksum(dbZipFile)
-                val changesDetected = dbFileChecksum != remoteChecksum
-
-                if (changesDetected || forceUpload) {
-                    if (changesDetected) {
-                        if (remoteChecksum != null) {
-                            slackMessenger.postSlackMessage(
-                                "Changes detected ($dbFileChecksum vs $remoteChecksum) - updating",
-                                logger
-                            )
-                        } else {
-                            logger.notice("No remote data - uploading")
-                        }
-                    } else {
-                        logger.notice("Force upload active - updating")
-                    }
-
-                    throwIfCanceled()
-                    val timestamp = Calendar.getInstance().timeInMillis
-                    val password = dbFileChecksum.toCharArray()
-                    compress(dbFile, dbZipFile, password, timestamp, dbFileChecksum)
-
-                    throwIfCanceled()
-                    // upload the zipped database
-                    gcManager.uploadObject(dbZipFile, timestamp, dbFileChecksum)
-                    // copy and upload the uncompressed database
-                    val locationsDbChecksum = calculateChecksum(locationsDbFile)
-                    gcManager.uploadObject(locationsDbFile, timestamp, locationsDbChecksum)
-                } else {
-                    logger.notice("No changes were detected, updating canceled")
-                    slackMessenger.postSlackMessage("No changes detected, updating canceled")
-                }
-
+            if (!offlineMode) {
+                // Uploaded even when no version changed: it holds the last good data, and when
+                // that was fetched, for a later run in which CardsRelay cannot be reached.
+                val locationsDbChecksum = calculateChecksum(locationsDbFile)
+                gcManager.uploadObject(locationsDbFile, Calendar.getInstance().timeInMillis, locationsDbChecksum)
                 gcManager.deleteLockFile()
             }
 
@@ -162,6 +170,71 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         }
     }
 
+    /**
+     * Zips [dbFile] as the published file for [version] and uploads it if it differs
+     * from what is already published (or [forceUpload] is set). In offline mode the
+     * zip is only written locally.
+     */
+    private suspend fun publishDatabase(
+        version: DatabaseVersion,
+        dbFile: File,
+        dbZipFile: File,
+        forceUpload: Boolean
+    ) {
+        val label = "v${version.number}"
+        val dbFileChecksum = calculateChecksum(dbFile)
+        logger.debug("$label DB file checksum $dbFileChecksum")
+
+        if (offlineMode) {
+            // Offline mode: still produce the zip locally, just skip remote checksum and uploads
+            val timestamp = Calendar.getInstance().timeInMillis
+            compress(dbFile, dbZipFile, dbFileChecksum.toCharArray(), timestamp, dbFileChecksum)
+            logger.notice("Offline mode: created ${dbZipFile.absolutePath}")
+            return
+        }
+
+        val remoteChecksum = gcManager.remoteChecksum(dbZipFile)
+        val changesDetected = dbFileChecksum != remoteChecksum
+        if (!changesDetected && !forceUpload) {
+            logger.notice("$label: no changes were detected, updating canceled")
+            slackMessenger.postSlackMessage("$label: no changes detected, updating canceled")
+            return
+        }
+
+        if (changesDetected) {
+            if (remoteChecksum != null) {
+                slackMessenger.postSlackMessage(
+                    "$label: changes detected ($dbFileChecksum vs $remoteChecksum) - updating",
+                    logger
+                )
+            } else {
+                logger.notice("$label: no remote data - uploading")
+            }
+        } else {
+            logger.notice("$label: force upload active - updating")
+        }
+
+        throwIfCanceled()
+        val timestamp = Calendar.getInstance().timeInMillis
+        compress(dbFile, dbZipFile, dbFileChecksum.toCharArray(), timestamp, dbFileChecksum)
+
+        throwIfCanceled()
+        gcManager.uploadObject(dbZipFile, timestamp, dbFileChecksum)
+    }
+
+    /** The published zip for [version]; GCManager uploads it as the matching .db object. */
+    private fun zipFileFor(version: DatabaseVersion, workingDir: File): File {
+        val name = "explore-v${version.number}"
+        return File(
+            workingDir,
+            when (mode) {
+                OperationMode.PRODUCTION -> "$name.zip"
+                OperationMode.TESTNET -> "$name-testnet.zip"
+                OperationMode.DEVNET -> "$name-devnet.zip"
+            }
+        )
+    }
+
     @Throws(InterruptedException::class)
     private fun throwIfCanceled() {
         if (!offlineMode && gcManager.cancelRequested()) {
@@ -169,17 +242,94 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         }
     }
 
+    /** Everything the explore databases are written from, and which versions to publish. */
+    private class MergedData(
+        val dcgData: List<MerchantData>,
+        val atmData: List<AtmLocation>,
+        val versions: Map<DatabaseVersion, CombinedResult>
+    )
+
+    /**
+     * Fetches every source once and merges them, writes the locations database, and
+     * returns the merged data for each version to publish. A version is written in its
+     * own subdirectory of the working directory so every zip still holds explore.db.
+     */
     @Throws(SQLException::class)
-    private suspend fun importData(dbFile: File, locationsDbFile: File) {
+    private suspend fun importData(workingDir: File, locationsDbFile: File): MergedData {
+        MerchantNameNormalizer.clear()
         val ctxDataSource = CTXSpendDataSource(slackMessenger, mode, debug)
         val ctxData = ctxDataSource.getDataList()
         val ctxReport = ctxDataSource.getReport()
         val piggyCardsDataSource = PiggyCardsDataSource(slackMessenger, mode, debug)
         val piggyCardsData = piggyCardsDataSource.getDataList()
         val piggyCardsReport = piggyCardsDataSource.getReport()
+        val fetchedAt = linkedMapOf<String, Instant>()
+        Instant.now().let { now ->
+            fetchedAt["CTX"] = now
+            fetchedAt["PiggyCards"] = now
+        }
+
+        // The locations database from before today: the baseline for the new and removed
+        // merchant report, and last good data for a provider that fails this run.
+        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb(workingDir) else null
+        var todaysLocationsFile: File? = null
+
+        // CardsRelay feeds only v5, so a CardsRelay failure must not stop v4 being published.
+        val cardsRelayDataSource = CardsRelayDataSource(slackMessenger, mode, debug)
+        var cardsRelayError: Exception? = null
+        val cardsRelayFresh = try {
+            cardsRelayDataSource.getDataList()
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (ex: Exception) {
+            logger.error("CardsRelay import failed: ${ex.message}", ex)
+            cardsRelayError = ex
+            null
+        }
+        // When CardsRelay fails, its records from an earlier run are published instead, so
+        // v5 keeps its merchants. A run earlier today is newer
+        // than the report's baseline, so it is tried first.
+        val cardsRelayLastGood = if (cardsRelayFresh == null) {
+            newestLastGoodData(
+                CardsRelayDataSource.SOURCE,
+                {
+                    if (!offlineMode) todaysLocationsFile = gcManager.downloadTodaysLocationsDb(workingDir)
+                    todaysLocationsFile
+                },
+                { previousLocationsFile }
+            )
+        } else {
+            null
+        }
+        when {
+            cardsRelayFresh != null -> fetchedAt[CardsRelayDataSource.SOURCE] = Instant.now()
+            cardsRelayLastGood != null -> {
+                fetchedAt[CardsRelayDataSource.SOURCE] = cardsRelayLastGood.fetchedAt
+                slackMessenger.postSlackMessage(
+                    "⚠️ CardsRelay unavailable (${cardsRelayError?.message}): publishing its" +
+                        " ${cardsRelayLastGood.records.size} records fetched ${cardsRelayLastGood.fetchedAt} instead",
+                    logger
+                )
+            }
+            else -> slackMessenger.postSlackMessage(
+                "⚠️ CardsRelay unavailable (${cardsRelayError?.message}) and no CardsRelay data from the last" +
+                    " ${MAX_LAST_GOOD_AGE.toDays()} days: publishing v5 without its merchants." +
+                    " Run the sync again once CardsRelay is back to restore them",
+                logger
+            )
+        }
+        val cardsRelayData = cardsRelayFresh ?: cardsRelayLastGood?.records.orEmpty()
+        val cardsRelayReport = when {
+            cardsRelayFresh != null -> cardsRelayDataSource.getReport()
+            else -> DataSourceReport(
+                CardsRelayDataSource.SOURCE,
+                cardsRelayData.mapNotNull { it.name }.distinct().size,
+                cardsRelayData.size
+            )
+        }
 
         // Generate HTML reports
-        listOf(ctxDataSource, piggyCardsDataSource).forEach { dataSource ->
+        listOf(ctxDataSource, piggyCardsDataSource, cardsRelayDataSource).forEach { dataSource ->
             val htmlFileName = dataSource.generateHtmlFile()
             if (htmlFileName != null && !offlineMode) {
                 val htmlFile = File(htmlFileName)
@@ -190,169 +340,67 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
         }
 
-        val report = SyncReport(listOf(ctxReport, piggyCardsReport))
+        val report = SyncReport(listOf(ctxReport, piggyCardsReport, cardsRelayReport))
         if (debug) {
             saveMerchantDataToCsv(ctxData, "ctx.csv")
             saveMerchantDataToCsv(piggyCardsData, "piggycards.csv")
+            saveMerchantDataToCsv(cardsRelayData, "cardsrelay.csv")
         }
-        var matchedInfo: List<MerchantLocationMerger.MatchInfo>? = null
 
-        val dbConnection = DriverManager.getConnection("jdbc:sqlite:${dbFile.path}")
-        val combinedMerchants = try {
-            // merchant table
-            var prepStatement = dbConnection.prepareStatement(MerchantData.INSERT_STATEMENT)
-            val dcgDataFlow = DCGDataSource(mode != OperationMode.PRODUCTION, slackMessenger, debug).getData(prepStatement)
-            val merger = MerchantLocationMerger(debug)
-            val combinedMerchants = merger.combineMerchants(listOf(ctxData, piggyCardsData))
-            logger.info("Duplicate locations: ${combinedMerchants.matchInfo.size}")
-            val merchantSet = hashSetOf<String>()
-            combinedMerchants.giftCardProviders.forEach { merchantSet.add(it.merchantId!!) }
-            logger.info("Total merchants: ${merchantSet.size}")
-            logger.info("Total Locations: ${combinedMerchants.merchants.size}")
-            report.mergedLocations = combinedMerchants.matchInfo.size
-            report.totalMerchants = merchantSet.size
-            report.totalLocations = combinedMerchants.merchants.size
+        // CTX and PiggyCards are matched by location once. PiggyCards brands sold above
+        // face value and CardsRelay, both online records only, are then layered on a copy
+        // so v4 stays exactly as it was: released wallets cannot price a negative discount.
+        val merger = MerchantLocationMerger(debug)
+        val withoutCardsRelay = merger.combineMerchants(listOf(ctxData, piggyCardsData))
+        val piggyCardsAboveFaceValue = piggyCardsDataSource.aboveFaceValueRecords.toList()
+        logger.info("PiggyCards brands above face value, v5 only: ${piggyCardsAboveFaceValue.map { it.name }}")
+        val withCardsRelay = merger.addOnlineOnlyProvider(
+            merger.addOnlineOnlyProvider(withoutCardsRelay, piggyCardsAboveFaceValue),
+            cardsRelayData
+        )
+        logger.info("Duplicate locations: ${withoutCardsRelay.matchInfo.size}")
 
-            matchedInfo = combinedMerchants.matchInfo
-            val combinedMerchantsFlow = combinedMerchants.merchants.asFlow().transform { data ->
-                data.transferInto(prepStatement)
-                emit(data)
-            }
-            
-            val merchantDataFlow = flowOf(dcgDataFlow, combinedMerchantsFlow).flattenConcat()
-            syncData(merchantDataFlow, prepStatement)
+        // The report describes the newest version, which holds every source.
+        val merchantSet = withCardsRelay.giftCardProviders.mapNotNull { it.merchantId }.toSet()
+        logger.info("Total merchants: ${merchantSet.size}")
+        logger.info("Total Locations: ${withCardsRelay.merchants.size}")
+        report.mergedLocations = withoutCardsRelay.matchInfo.size
+        report.totalMerchants = merchantSet.size
+        report.totalLocations = withCardsRelay.merchants.size
 
-            // gift_card_provider table
-            prepStatement = dbConnection.prepareStatement(GiftCardProvider.INSERT_STATEMENT)
-            val giftCardProviderFlow = combinedMerchants.giftCardProviders.asFlow().transform { data ->
-                data.transferInto(prepStatement)
-                emit(data)
-            }
-            syncData(giftCardProviderFlow, prepStatement)
+        // DCG merchants and ATMs go into every version unchanged, so fetch them once.
+        val dcgData = DCGDataSource(mode != OperationMode.PRODUCTION, slackMessenger, debug).getDataList()
+        val atmData = CoinAtmRadarDataSource(slackMessenger, debug).getDataList()
 
-            // atm table
-            prepStatement = dbConnection.prepareStatement(AtmLocation.INSERT_STATEMENT)
-            val coinAtmRadarDataFlow = CoinAtmRadarDataSource(slackMessenger, debug).getData(prepStatement)
-            val atmDataFlow = flowOf(coinAtmRadarDataFlow).flattenConcat()
-            syncData(atmDataFlow, prepStatement)
-            combinedMerchants
-        } catch (ex: SQLException) {
-            logger.error(ex.message, ex)
-            throw ex
-        } finally {
-            if (!dbConnection.isClosed) {
-                dbConnection.close()
-            }
-        }
+        val versions = dataByVersion(withoutCardsRelay, withCardsRelay)
 
         // Compare to the previously created database
-        val previousLocationsFile = if (!offlineMode) gcManager.downloadMostRecentLocationsDb() else null
-        
-        val ctxLocations = mutableListOf<MerchantData>()
-        val piggyCardsLocations = mutableListOf<MerchantData>()
-
         previousLocationsFile?.let { locationFile ->
             logger.info("Loading previous locations data from ${locationFile.name}")
             val previousDbConnection = DriverManager.getConnection("jdbc:sqlite:${locationFile.path}")
             try {
-                // Load CTX records
-                val ctxQuery = "SELECT * FROM from_providers WHERE source = 'CTX'"
-                previousDbConnection.prepareStatement(ctxQuery).use { statement ->
-                    val resultSet = statement.executeQuery()
-                    while (resultSet.next()) {
-                        ctxLocations.add(MerchantData(
-                            merchantId = resultSet.getString("merchantId"),
-                            active = resultSet.getInt("active") == 1,
-                            name = resultSet.getString("name"),
-                            address1 = resultSet.getString("address1"),
-                            address2 = resultSet.getString("address2"),
-                            address3 = resultSet.getString("address3"),
-                            address4 = resultSet.getString("address4"),
-                            latitude = resultSet.getObject("latitude") as Double?,
-                            longitude = resultSet.getObject("longitude") as Double?,
-                            website = resultSet.getString("website"),
-                            phone = resultSet.getString("phone"),
-                            territory = resultSet.getString("territory"),
-                            city = resultSet.getString("city"),
-                            source = resultSet.getString("source"),
-                            sourceId = resultSet.getString("sourceId"),
-                            type = resultSet.getString("type"),
-                            redeemType = resultSet.getString("redeemType"),
-                            savingsPercentage = resultSet.getObject("savingsPercentage") as Int?,
-                            denominationsType = resultSet.getString("denominationsType")
-                        ))
+                val currentMerchants = listOf(
+                    MerchantNames("CTX", ctxDataSource.merchantList) { it },
+                    MerchantNames("PiggyCards", piggyCardsDataSource.merchantList) {
+                        MerchantNameNormalizer.normalizeName(it)
+                    },
+                    // Without a catalogue this run, every CardsRelay merchant would look removed.
+                    MerchantNames(CardsRelayDataSource.SOURCE, cardsRelayDataSource.merchantList) { it }
+                        .takeIf { cardsRelayFresh != null }
+                ).filterNotNull()
+                currentMerchants.forEach { current ->
+                    val previous = loadPreviousMerchantNames(previousDbConnection, current.source)
+                    val (newMerchants, removedMerchants) =
+                        findListDifferences(previous, current.names.toList(), current.key)
+                    logger.info("${current.source}: ${previous.size} previous merchant names")
+                    logger.info("${current.source} New merchants: $newMerchants")
+                    logger.info("${current.source} Removed merchants: $removedMerchants")
+                    report[current.source]?.let {
+                        report.updateDataSourceReport(
+                            it.copy(newMerchants = newMerchants, removedMerchants = removedMerchants)
+                        )
                     }
                 }
-                
-                // Load PiggyCards records
-                val piggyQuery = "SELECT * FROM from_providers WHERE source = 'PiggyCards'"
-                previousDbConnection.prepareStatement(piggyQuery).use { statement ->
-                    val resultSet = statement.executeQuery()
-                    while (resultSet.next()) {
-                        piggyCardsLocations.add(MerchantData(
-                            merchantId = resultSet.getString("merchantId"),
-                            active = resultSet.getInt("active") == 1,
-                            name = resultSet.getString("name"),
-                            address1 = resultSet.getString("address1"),
-                            address2 = resultSet.getString("address2"),
-                            address3 = resultSet.getString("address3"),
-                            address4 = resultSet.getString("address4"),
-                            latitude = resultSet.getObject("latitude") as Double?,
-                            longitude = resultSet.getObject("longitude") as Double?,
-                            website = resultSet.getString("website"),
-                            phone = resultSet.getString("phone"),
-                            territory = resultSet.getString("territory"),
-                            city = resultSet.getString("city"),
-                            source = resultSet.getString("source"),
-                            sourceId = resultSet.getString("sourceId"),
-                            type = resultSet.getString("type"),
-                            redeemType = resultSet.getString("redeemType"),
-                            savingsPercentage = resultSet.getObject("savingsPercentage") as Int?,
-                            denominationsType = resultSet.getString("denominationsType")
-                        ))
-                    }
-                }
-                
-                // Query distinct names from both sources
-                val previousCTXMerchants = mutableListOf<String>()
-                val previousPiggyCardsMerchants = mutableListOf<String>()
-                
-                // Load distinct CTX names
-                val ctxNamesQuery = "SELECT DISTINCT name FROM from_providers WHERE source = 'CTX' AND name IS NOT NULL"
-                previousDbConnection.prepareStatement(ctxNamesQuery).use { statement ->
-                    val resultSet = statement.executeQuery()
-                    while (resultSet.next()) {
-                        previousCTXMerchants.add(resultSet.getString("name"))
-                    }
-                }
-                
-                // Load distinct PiggyCards names
-                val piggyNamesQuery = "SELECT DISTINCT name FROM from_providers WHERE source = 'PiggyCards' AND name IS NOT NULL"
-                previousDbConnection.prepareStatement(piggyNamesQuery).use { statement ->
-                    val resultSet = statement.executeQuery()
-                    while (resultSet.next()) {
-                        previousPiggyCardsMerchants.add(resultSet.getString("name"))
-                    }
-                }
-                
-                logger.info("Loaded ${ctxLocations.size} CTX locations and ${piggyCardsLocations.size} PiggyCards locations from previous database")
-                logger.info("Found ${previousCTXMerchants.size} distinct CTX merchant names and ${previousPiggyCardsMerchants.size} distinct PiggyCards merchant names")
-
-                val currentCTXMerchants = ctxDataSource.merchantList.toList()
-                val (newCTX, removedCTX) = findListDifferences(previousCTXMerchants, currentCTXMerchants) {
-                    it
-                }
-                logger.info("CTX New merchants: $newCTX")
-                logger.info("CTX Removed merchants: $removedCTX")
-                 report.updateDataSourceReport(report["CTX"]!!.copy(newMerchants = newCTX, removedMerchants =  removedCTX))
-
-                val currentPiggyCardsMerchants = piggyCardsDataSource.merchantList.toList()
-                val (newPC, removedPC) = findListDifferences(previousPiggyCardsMerchants, currentPiggyCardsMerchants) {
-                    MerchantNameNormalizer.normalizeName(it)
-                }
-                logger.info("PiggyCards New merchants: $newPC")
-                logger.info("PiggyCards Removed merchants: $removedPC")
-                report.updateDataSourceReport(report["PiggyCards"]!!.copy(newMerchants = newPC, removedMerchants =  removedPC))
             } catch (ex: SQLException) {
                 logger.warn("Failed to load previous locations data: ${ex.message}")
             } finally {
@@ -362,16 +410,21 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
         }
 
+        // Both have been read, and on Cloud Functions the working directory is memory-backed.
+        previousLocationsFile?.delete()
+        todaysLocationsFile?.delete()
 
         // Process locations database
         val locationsDbConnection = DriverManager.getConnection("jdbc:sqlite:${locationsDbFile.path}")
         try {
             createLocationsTable(locationsDbConnection, "from_providers")
-            populateLocationsTable(locationsDbConnection, "from_providers", ctxData + piggyCardsData)
+            populateLocationsTable(locationsDbConnection, "from_providers", ctxData + piggyCardsData + cardsRelayData)
             createDuplicatesTable(locationsDbConnection)
-            populateDuplicatesTable(locationsDbConnection, matchedInfo, ctxData, piggyCardsData)
+            populateDuplicatesTable(locationsDbConnection, withoutCardsRelay.matchInfo, ctxData, piggyCardsData)
             createLocationsTable(locationsDbConnection, "final")
-            populateLocationsTable(locationsDbConnection, "final", combinedMerchants.merchants)
+            populateLocationsTable(locationsDbConnection, "final", withCardsRelay.merchants)
+            ProviderSnapshot.createStatusTable(locationsDbConnection)
+            ProviderSnapshot.writeFetchedAt(locationsDbConnection, fetchedAt)
         } catch (ex: SQLException) {
             logger.error(ex.message, ex)
             throw ex
@@ -381,12 +434,114 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
         }
         slackMessenger.postSlackMessage(report.toString(), logger)
+        return MergedData(dcgData, atmData, versions)
     }
+
+    /**
+     * [source]'s last good data from the first of [locationsFiles], newest first, that has
+     * any. A later file is only fetched when the ones before it had none. Never throws: a
+     * missing fallback must not fail the run.
+     */
+    internal fun newestLastGoodData(
+        source: String,
+        vararg locationsFiles: () -> File?
+    ): ProviderSnapshot.Snapshot? = locationsFiles.asSequence().mapNotNull { locationsFile ->
+        val file = try {
+            locationsFile()
+        } catch (ex: Exception) {
+            logger.warn("$source: could not download a locations database to fall back on: ${ex.message}")
+            null
+        }
+        lastGoodData(file, source)
+    }.firstOrNull()
+
+    /**
+     * [source]'s records from an earlier run's locations database, if it has any that
+     * are no older than [MAX_LAST_GOOD_AGE]. Never throws, as above.
+     */
+    private fun lastGoodData(previousLocationsFile: File?, source: String): ProviderSnapshot.Snapshot? {
+        if (previousLocationsFile == null) {
+            logger.warn("$source: no previous locations database to fall back on")
+            return null
+        }
+        val snapshot = try {
+            ProviderSnapshot.load(previousLocationsFile, source)
+        } catch (ex: Exception) {
+            logger.warn("$source: could not read ${previousLocationsFile.name}: ${ex.message}")
+            return null
+        }
+        if (snapshot == null) {
+            logger.warn("$source: ${previousLocationsFile.name} has no records to fall back on")
+            return null
+        }
+        if (!isRecentEnough(snapshot.fetchedAt, Instant.now())) {
+            logger.warn("$source: last good data from ${snapshot.fetchedAt} is too old to publish")
+            return null
+        }
+        return snapshot
+    }
+
+    /** A source's current merchant names, and how to compare them with the previous run's. */
+    private class MerchantNames(
+        val source: String,
+        val names: Collection<String>,
+        val key: (String) -> Any?
+    )
+
+    @Throws(SQLException::class)
+    private fun loadPreviousMerchantNames(connection: Connection, source: String): List<String> {
+        val names = mutableListOf<String>()
+        connection.prepareStatement(
+            "SELECT DISTINCT name FROM from_providers WHERE source = ? AND name IS NOT NULL"
+        ).use { statement ->
+            statement.setString(1, source)
+            val resultSet = statement.executeQuery()
+            while (resultSet.next()) {
+                names.add(resultSet.getString("name"))
+            }
+        }
+        return names
+    }
+
+    /** Writes the merchant, gift_card_providers and atm tables of one explore database. */
+    @Throws(SQLException::class)
+    private suspend fun writeExploreDatabase(
+        dbFile: File,
+        dcgData: List<MerchantData>,
+        combined: CombinedResult,
+        atmData: List<AtmLocation>
+    ) {
+        val dbConnection = DriverManager.getConnection("jdbc:sqlite:${dbFile.path}")
+        try {
+            var prepStatement = dbConnection.prepareStatement(MerchantData.INSERT_STATEMENT)
+            syncData(transferFlow(dcgData + combined.merchants, prepStatement), prepStatement)
+
+            prepStatement = dbConnection.prepareStatement(GiftCardProvider.INSERT_STATEMENT)
+            syncData(transferFlow(combined.giftCardProviders, prepStatement), prepStatement)
+
+            prepStatement = dbConnection.prepareStatement(AtmLocation.INSERT_STATEMENT)
+            syncData(transferFlow(atmData, prepStatement), prepStatement)
+        } catch (ex: SQLException) {
+            logger.error(ex.message, ex)
+            throw ex
+        } finally {
+            if (!dbConnection.isClosed) {
+                dbConnection.close()
+            }
+        }
+    }
+
+    private fun <T : Data> transferFlow(items: Collection<T>, prepStatement: PreparedStatement): Flow<T> =
+        items.asFlow().transform { data ->
+            data.transferInto(prepStatement)
+            emit(data)
+        }
 
 
     @Throws(IOException::class)
-    private fun createEmptyDB(workingDir: File): File {
-        val dbFile = File(workingDir, "explore.db")
+    private fun createEmptyDB(directory: File): File {
+        directory.mkdirs()
+        val dbFile = File(directory, "explore.db")
         if (dbFile.exists()) {
             dbFile.delete()
         }
@@ -485,50 +640,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
     @Throws(SQLException::class)
     private fun populateLocationsTable(connection: Connection, tableName: String, data: List<MerchantData>) {
-        val insertSQL = """
-            INSERT INTO $tableName (
-                merchantId,
-                active, name, address1, address2, address3, address4,
-                latitude, longitude, website, phone, territory, city,
-                source, sourceId,
-                type, redeemType, savingsPercentage, denominationsType
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """.trimIndent()
-
-        connection.prepareStatement(insertSQL).use { prepStatement ->
-            for (merchant in data) {
-                prepStatement.setString(1, merchant.merchantId)
-                prepStatement.setInt(2, if (merchant.active == true) 1 else 0)
-                prepStatement.setString(3, merchant.name)
-                prepStatement.setString(4, merchant.address1)
-                prepStatement.setString(5, merchant.address2)
-                prepStatement.setString(6, merchant.address3)
-                prepStatement.setString(7, merchant.address4)
-                merchant.latitude?.let { prepStatement.setDouble(8, it) } ?: prepStatement.setNull(
-                    8,
-                    java.sql.Types.REAL
-                )
-                merchant.longitude?.let { prepStatement.setDouble(9, it) } ?: prepStatement.setNull(
-                    9,
-                    java.sql.Types.REAL
-                )
-                prepStatement.setString(10, merchant.website)
-                prepStatement.setString(11, merchant.phone)
-                prepStatement.setString(12, merchant.territory)
-                prepStatement.setString(13, merchant.city)
-                prepStatement.setString(14, merchant.source)
-                prepStatement.setString(15, merchant.sourceId)
-                prepStatement.setString(16, merchant.type)
-                prepStatement.setString(17, merchant.redeemType)
-                merchant.savingsPercentage?.let { prepStatement.setInt(18, it) } ?: prepStatement.setNull(
-                    18,
-                    java.sql.Types.INTEGER
-                )
-                prepStatement.setString(19, merchant.denominationsType)
-                prepStatement.addBatch()
-            }
-            prepStatement.executeBatch()
-        }
+        ProviderSnapshot.writeRecords(connection, tableName, data)
         logger.info("Populated locations table with ${data.size} records")
     }
 
