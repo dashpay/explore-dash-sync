@@ -161,11 +161,14 @@ class ProviderSnapshotTest {
     }
 
     @Test
-    fun publishesLastGoodDataForUpToThreeDays() {
+    fun publishesThePreviousRunsDataButNothingOlder() {
+        // The sync runs every 14 days.
         val now = Instant.parse("2026-12-11T12:00:00Z")
 
-        assertTrue(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(3)), now))
-        assertFalse(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(3)).minusSeconds(1), now))
+        assertTrue(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(14)), now))
+        assertTrue(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(15)), now))
+        assertFalse(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(15)).minusSeconds(1), now))
+        assertFalse(SyncProcessor.isRecentEnough(now.minus(Duration.ofDays(28)), now))
     }
 
     private fun locationsDb(name: String, fetchedAt: Instant, vararg records: MerchantData): File {
@@ -212,7 +215,7 @@ class ProviderSnapshotTest {
             assertEquals(yesterday, processor.newestLastGoodData("CardsRelay", today, { previous })?.fetchedAt)
         }
 
-        val expired = locationsDb("expired.db", now.minus(Duration.ofDays(4)), cardsRelayRecord)
+        val expired = locationsDb("expired.db", now.minus(Duration.ofDays(16)), cardsRelayRecord)
         assertNull(processor.newestLastGoodData("CardsRelay", { null }, { expired }))
     }
 }

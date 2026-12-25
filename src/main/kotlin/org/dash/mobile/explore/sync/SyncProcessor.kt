@@ -61,17 +61,14 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         const val BUILD = 9
 
         /**
-         * The versions to publish and the merged data each gets. When CardsRelay could not
-         * be read and has no recent last good data, versions that include it are left out,
-         * so their last published copy stays in place instead of losing every CardsRelay
-         * merchant.
+         * The merged data each version gets. Every version is published on every run: when
+         * CardsRelay has no recent data, v5 goes out without it, so that its CTX and
+         * PiggyCards data does not go stale too.
          */
-        internal fun <T> versionsToPublish(
-            cardsRelayAvailable: Boolean,
+        internal fun <T> dataByVersion(
             withoutCardsRelay: T,
             withCardsRelay: T
         ): Map<DatabaseVersion, T> = DATABASE_VERSIONS
-            .filter { cardsRelayAvailable || !it.includesCardsRelay }
             .associateWith { if (it.includesCardsRelay) withCardsRelay else withoutCardsRelay }
 
         // Prevents two concurrent invocations in the same JVM (Cloud Function container)
@@ -81,9 +78,11 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
 
         /**
          * How old a provider's last good data may be and still be published when the
-         * provider cannot be reached. Past this, prices and stock are too stale to show.
+         * provider cannot be reached. The sync runs every 14 days, so this allows the previous
+         * run's data and a day's leeway, but not data from the run before that. If the
+         * schedule gets longer, this has to as well, or the fallback never applies.
          */
-        val MAX_LAST_GOOD_AGE: Duration = Duration.ofDays(3)
+        val MAX_LAST_GOOD_AGE: Duration = Duration.ofDays(15)
 
         internal fun isRecentEnough(fetchedAt: Instant, now: Instant): Boolean =
             Duration.between(fetchedAt, now) <= MAX_LAST_GOOD_AGE
@@ -288,7 +287,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             null
         }
         // When CardsRelay fails, its records from an earlier run are published instead, so
-        // v5 still gets this run's CTX and PiggyCards data. A run earlier today is newer
+        // v5 keeps its merchants. A run earlier today is newer
         // than the report's baseline, so it is tried first.
         val cardsRelayLastGood = if (cardsRelayFresh == null) {
             newestLastGoodData(
@@ -314,13 +313,12 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
             }
             else -> slackMessenger.postSlackMessage(
                 "⚠️ CardsRelay unavailable (${cardsRelayError?.message}) and no CardsRelay data from the last" +
-                    " ${MAX_LAST_GOOD_AGE.toDays()} days: publishing only the versions without it;" +
-                    " the others keep their last published copy",
+                    " ${MAX_LAST_GOOD_AGE.toDays()} days: publishing v5 without its merchants." +
+                    " Run the sync again once CardsRelay is back to restore them",
                 logger
             )
         }
         val cardsRelayData = cardsRelayFresh ?: cardsRelayLastGood?.records.orEmpty()
-        val cardsRelayAvailable = cardsRelayFresh != null || cardsRelayLastGood != null
         val cardsRelayReport = when {
             cardsRelayFresh != null -> cardsRelayDataSource.getReport()
             else -> DataSourceReport(
@@ -374,7 +372,7 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val dcgData = DCGDataSource(mode != OperationMode.PRODUCTION, slackMessenger, debug).getDataList()
         val atmData = CoinAtmRadarDataSource(slackMessenger, debug).getDataList()
 
-        val versions = versionsToPublish(cardsRelayAvailable, withoutCardsRelay, withCardsRelay)
+        val versions = dataByVersion(withoutCardsRelay, withCardsRelay)
 
         // Compare to the previously created database
         previousLocationsFile?.let { locationFile ->

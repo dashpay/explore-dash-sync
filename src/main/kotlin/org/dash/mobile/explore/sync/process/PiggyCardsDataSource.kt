@@ -229,7 +229,7 @@ class PiggyCardsDataSource(slackMessenger: SlackMessenger, private val mode: Ope
     /**
      * The online record of each brand whose best card costs more than face value. These
      * are not emitted with the rest: released wallets that read explore-v4 cannot price
-     * a negative discount, so the sync adds them to v5 only, online only, for testing.
+     * a negative discount, so the sync adds them to v5 only, online only.
      */
     val aboveFaceValueRecords = arrayListOf<MerchantData>()
 

@@ -183,9 +183,9 @@ CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in productio
 CardsRelay sells them; a disabled provider's discount does not raise the merchant's.
 Products without a `savingsPercentage` or `denominationsType` are skipped.
 If CardsRelay cannot be reached, or its catalogue has nothing to publish, the sync
-publishes v5 with CardsRelay's records from the latest earlier run instead (one earlier today included), read from that run's locations
-database (`from_providers`, with the fetch time in `source_status`), which every run uploads
-even when no version changed. The records are used as long as they are no older than
-`SyncProcessor.MAX_LAST_GOOD_AGE` (3 days). Slack is told either way. With no recent data,
-v5 is not published that run and its last published copy stays in place; v4 is published
-as usual.
+publishes v5 with CardsRelay's records from the latest earlier run instead (one earlier
+today included). They are read from that run's locations database (`from_providers`, with
+the fetch time in `source_status`), which every run uploads even when no version changed.
+The records are used as long as they are no older than `SyncProcessor.MAX_LAST_GOOD_AGE`:
+15 days, because the sync runs every 14. Older than that, v5 is published without
+CardsRelay until a sync can read it again. Slack is told either way, and v4 is not affected.
