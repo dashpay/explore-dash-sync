@@ -185,8 +185,10 @@ Products without a `savingsPercentage` or `denominationsType` are skipped.
 A merchant only CardsRelay sells gets its `type` from the catalogue's `channel`: `in_store` is
 `physical`, `both` is `both`, and `online` or no channel is `online`. CardsRelay has no store
 addresses, so the `physical` and `both` ones have an empty address and a NULL latitude and
-longitude, which wallets must read as "no location" (online merchants are still at 0,0). A merchant CTX or PiggyCards also sells keeps its own type, and an online-only
-card is left out when the merchant has stores.
+longitude, which wallets must read as "no location" (online merchants are still at 0,0). A
+merchant CTX or PiggyCards also sells keeps its own type, and an online-only card is left out
+when the merchant has stores. In v5, a merchant CTX says is used both online and in stores is
+also `both` with a NULL position when nobody gives us its stores.
 If CardsRelay cannot be reached, or its catalogue has nothing to publish, the sync
 publishes v5 with CardsRelay's records from the latest earlier run instead (one earlier
 today included). They are read from that run's locations database (`from_providers`, with

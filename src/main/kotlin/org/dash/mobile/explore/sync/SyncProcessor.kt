@@ -354,12 +354,13 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         val withoutCardsRelay = merger.combineMerchants(listOf(ctxData, piggyCardsData))
         val piggyCardsAboveFaceValue = piggyCardsDataSource.aboveFaceValueRecords.toList()
         logger.info("PiggyCards brands above face value, v5 only: ${piggyCardsAboveFaceValue.map { it.name }}")
-        val withCardsRelay = merger.addProviderWithoutLocations(
+        val withEveryProvider = merger.addProviderWithoutLocations(
             merger.addProviderWithoutLocations(withoutCardsRelay, piggyCardsAboveFaceValue),
             cardsRelayData,
             // Empty when this run has no catalogue: the last good data does not say.
             cardsRelayDataSource.onlineOnlyProducts
         )
+        val withCardsRelay = merger.markUsedInStores(withEveryProvider, "CTX", ctxDataSource.usedBothWays)
         report.updateDataSourceReport(
             cardsRelayReport.copy(notOfferedAtStores = withCardsRelay.notOfferedAtStores)
         )

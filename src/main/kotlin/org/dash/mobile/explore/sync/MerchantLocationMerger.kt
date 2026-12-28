@@ -22,7 +22,8 @@ class MerchantLocationMerger(private val debug: Boolean) {
     companion object {
         private const val ONLINE_TYPE = "online"
         private const val PHYSICAL_TYPE = "physical"
-        private val TYPES_WITHOUT_LOCATION = setOf(ONLINE_TYPE, PHYSICAL_TYPE, "both")
+        private const val BOTH_TYPE = "both"
+        private val TYPES_WITHOUT_LOCATION = setOf(ONLINE_TYPE, PHYSICAL_TYPE, BOTH_TYPE)
     }
 
     data class CoordinateMatch(
@@ -297,6 +298,34 @@ class MerchantLocationMerger(private val debug: Boolean) {
             records.size, attached, merchants.size - base.merchants.size
         )
         return CombinedResult(merchants, providers.values.toList(), base.matchInfo, notOfferedAtStores)
+    }
+
+    /**
+     * Marks the online listing of a merchant that [provider] says is used in stores too as
+     * "both", when no provider gives us any of its stores. Its position becomes NULL, as in
+     * [addProviderWithoutLocations]. A merchant with stores keeps its online listing: the
+     * stores already show that it can be used there.
+     *
+     * [productIds] are the provider's own ids. [base] is not modified. Call this last:
+     * [addProviderWithoutLocations] only joins listings that are still online.
+     */
+    fun markUsedInStores(base: CombinedResult, provider: String, productIds: Set<String>): CombinedResult {
+        val usedInStores = base.giftCardProviders
+            .filter { it.provider == provider && it.sourceId in productIds }
+            .mapNotNullTo(hashSetOf()) { it.merchantId }
+        base.merchants.forEach { if (it.type == PHYSICAL_TYPE) usedInStores.remove(it.merchantId) }
+
+        val marked = arrayListOf<String?>()
+        val merchants = base.merchants.map { merchant ->
+            if (merchant.type == ONLINE_TYPE && merchant.merchantId in usedInStores) {
+                marked.add(merchant.name)
+                merchant.copy(type = BOTH_TYPE, address1 = "", nullPosition = true)
+            } else {
+                merchant
+            }
+        }
+        logger.info("$provider merchants also used in stores we have no locations of: ${marked.size} $marked")
+        return base.copy(merchants = merchants)
     }
 
     /**

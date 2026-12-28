@@ -135,6 +135,49 @@ class OnlineOnlyProviderMergeTest {
         assertTrue(writtenPositions(base.merchants).values.none { it.first == null || it.second == null })
     }
 
+    @Test
+    fun marksAMerchantUsedInStoresWhenNobodyHasItsStores() {
+        val ctx = listOf(
+            online("CTX", "ctx-pancake", "Plover Pancakes", 200),
+            online("CTX", "ctx-coat", "Curlew Coats", 200),
+            online("CTX", "ctx-app", "Avocet App", 200),
+            online("CTX", "ctx-ice", "Eider Ice", 200),
+            online("CTX", "ctx-quarry", "Quarry Hardware", 200),
+            physical("CTX", "ctx-quarry", "Quarry Hardware", 40.0, -75.0)
+        )
+        // PiggyCards sells Curlew Coats without stores, and has the only stores of Eider Ice.
+        val piggyCards = listOf(
+            online("PiggyCards", "pc-coat", "Curlew Coats", 300),
+            physical("PiggyCards", "pc-ice", "Eider Ice", 41.0, -76.0)
+        )
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val withCardsRelay = merger.addProviderWithoutLocations(
+            base,
+            listOf(online("CardsRelay", "cr-coat", "Curlew Coats", 350))
+        )
+        val usedBothWays = setOf("ctx-pancake", "ctx-coat", "ctx-ice", "ctx-quarry")
+        val result = merger.markUsedInStores(withCardsRelay, "CTX", usedBothWays)
+
+        assertEquals(
+            mapOf(
+                ("Plover Pancakes" to "both") to (null to null),
+                ("Curlew Coats" to "both") to (null to null),
+                ("Avocet App" to "online") to (0.0 to 0.0),
+                ("Eider Ice" to "online") to (0.0 to 0.0),
+                ("Eider Ice" to "physical") to (41.0 to -76.0),
+                ("Quarry Hardware" to "online") to (0.0 to 0.0),
+                ("Quarry Hardware" to "physical") to (40.0 to -75.0)
+            ),
+            writtenPositions(result.merchants)
+        )
+        val coats = result.merchants.single { it.name == "Curlew Coats" }
+        assertEquals("", coats.address1)
+        assertEquals(350, coats.savingsPercentage)
+        assertEquals(withCardsRelay.giftCardProviders, result.giftCardProviders)
+        // What v4 is written from stays as it was.
+        assertTrue(base.merchants.none { it.type == "both" || it.nullPosition })
+    }
+
     /** Position by name and type, as written to a copy of the empty explore database. */
     private fun writtenPositions(merchants: List<MerchantData>): Map<Pair<String, String>, Pair<Double?, Double?>> {
         val file = File.createTempFile("explore", ".db")

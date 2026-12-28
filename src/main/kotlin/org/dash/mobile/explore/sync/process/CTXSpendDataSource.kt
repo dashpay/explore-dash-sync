@@ -63,6 +63,9 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
     private var allMerchants = linkedMapOf<String, JsonObject>()
     private var merchantLocations = linkedMapOf<String, MutableList<JsonObject>>() // merchantId -> locations
 
+    /** Ids of the live merchants CTX says are redeemable both in-store and online. */
+    val usedBothWays: Set<String> get() = idsUsedBothWays(allMerchants)
+
     interface Endpoint {
         data class Pagination(
             val page: Int,
@@ -502,6 +505,9 @@ class CTXSpendDataSource(slackMessenger: SlackMessenger, private val operationMo
         addProperty("city", "")
         addProperty("phone", "")
     }
+
+    internal fun idsUsedBothWays(merchants: Map<String, JsonObject>): Set<String> =
+        merchants.filterValues { it.optStringOrNull("type") == ANY_TYPE }.keys
 
     private fun isValidLocation(type: String?, location: JsonObject): Boolean {
         if (type == null) {
