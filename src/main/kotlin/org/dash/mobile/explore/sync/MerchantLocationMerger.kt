@@ -212,7 +212,9 @@ class MerchantLocationMerger(private val debug: Boolean) {
      *    savings. Its type stays as it is, because it describes the other providers' cards too.
      *  - If [base] has the merchant only as storefronts, the provider is attached to them.
      *    Unless the card is for stores only, the merchant also gets an online listing.
-     *  - Otherwise the record is added as a new merchant, with its own type.
+     *  - Otherwise the record is added as a new merchant, with its own type. Unless it is
+     *    online, its position is NULL in the explore database: it has stores, but nobody
+     *    says where.
      *
      * Ids come from [MerchantNameNormalizer], so every record of a merchant shares one and a
      * provider is offered at all of them. A record in [onlineOnlyProducts] cannot be used at
@@ -272,15 +274,17 @@ class MerchantLocationMerger(private val debug: Boolean) {
             } else if (hasStores && item.type == PHYSICAL_TYPE) {
                 attached++
             } else {
+                // Its stores are listed already, so this is only its online side.
+                val type = if (hasStores) ONLINE_TYPE else item.type
                 listingIndex[normalizedName] = merchants.size
                 merchants.add(
                     item.copy(
                         merchantId = merchantId,
                         name = normalizedName,
                         logoLocation = MerchantNameNormalizer.getLogo(itemName),
-                        // Its stores are listed already, so this is only its online side.
-                        type = if (hasStores) ONLINE_TYPE else item.type,
-                        address1 = if (hasStores) ONLINE_TYPE else item.address1
+                        type = type,
+                        address1 = if (hasStores) ONLINE_TYPE else item.address1,
+                        nullPosition = type != ONLINE_TYPE
                     )
                 )
             }

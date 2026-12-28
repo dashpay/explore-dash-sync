@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.File
+import java.sql.DriverManager
 
 class OnlineOnlyProviderMergeTest {
 
@@ -107,6 +109,56 @@ class OnlineOnlyProviderMergeTest {
         assertEquals("", grocer.address1)
         assertEquals("both", result.merchants.single { it.name == "Bittern Bath" }.type)
         assertEquals("cr-grocer", result.giftCardProviders.single { it.merchantId == grocer.merchantId }.sourceId)
+    }
+
+    @Test
+    fun writesNullOnlyForAStoreMerchantWithNoLocation() {
+        val base = merger.combineMerchants(listOf(ctx, piggyCards))
+        val result = merger.addProviderWithoutLocations(
+            base,
+            listOf(
+                withType("cr-grocer", "Grebe Grocer", "physical"),
+                withType("cr-bath", "Bittern Bath", "both"),
+                withType("cr-quarry", "Quarry Hardware", "both"),
+                online("CardsRelay", "cr-esim", "Egret eSIM", 100)
+            )
+        )
+
+        val positions = writtenPositions(result.merchants)
+        assertEquals(null to null, positions["Grebe Grocer" to "physical"])
+        assertEquals(null to null, positions["Bittern Bath" to "both"])
+        // Unchanged: online listings are at 0,0 and real stores where they are.
+        assertEquals(0.0 to 0.0, positions["Egret eSIM" to "online"])
+        assertEquals(0.0 to 0.0, positions["Quarry Hardware" to "online"])
+        assertEquals(40.0 to -75.0, positions["Quarry Hardware" to "physical"])
+        // v4 is written from base, where nothing is ever NULL.
+        assertTrue(writtenPositions(base.merchants).values.none { it.first == null || it.second == null })
+    }
+
+    /** Position by name and type, as written to a copy of the empty explore database. */
+    private fun writtenPositions(merchants: List<MerchantData>): Map<Pair<String, String>, Pair<Double?, Double?>> {
+        val file = File.createTempFile("explore", ".db")
+        try {
+            javaClass.getResourceAsStream("/explore-empty.db")!!.use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            DriverManager.getConnection("jdbc:sqlite:${file.path}").use { connection ->
+                connection.prepareStatement(MerchantData.INSERT_STATEMENT).use { statement ->
+                    merchants.forEach { it.transferInto(statement).executeUpdate() }
+                }
+                connection.createStatement().executeQuery("SELECT name, type, latitude, longitude FROM merchant").use {
+                    val positions = hashMapOf<Pair<String, String>, Pair<Double?, Double?>>()
+                    while (it.next()) {
+                        val latitude = it.getDouble(3).takeUnless { _ -> it.wasNull() }
+                        val longitude = it.getDouble(4).takeUnless { _ -> it.wasNull() }
+                        positions[it.getString(1) to it.getString(2)] = latitude to longitude
+                    }
+                    return positions
+                }
+            }
+        } finally {
+            file.delete()
+        }
     }
 
     @Test
