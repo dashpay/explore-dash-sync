@@ -182,6 +182,11 @@ CardsRelay is read from `https://api.cardsrelay.com` (Dash mainnet) in productio
 `active = 0` on their `gift_card_providers` row, and on the merchant rows too when only
 CardsRelay sells them; a disabled provider's discount does not raise the merchant's.
 Products without a `savingsPercentage` or `denominationsType` are skipped.
+A merchant only CardsRelay sells gets its `type` from the catalogue's `channel`: `in_store` is
+`physical`, `both` is `both`, and `online` or no channel is `online`. CardsRelay has no store
+addresses, so these merchants have no address and are at position 0,0, which wallets must read
+as "no location". A merchant CTX or PiggyCards also sells keeps its own type, and an online-only
+card is left out when the merchant has stores.
 If CardsRelay cannot be reached, or its catalogue has nothing to publish, the sync
 publishes v5 with CardsRelay's records from the latest earlier run instead (one earlier
 today included). They are read from that run's locations database (`from_providers`, with

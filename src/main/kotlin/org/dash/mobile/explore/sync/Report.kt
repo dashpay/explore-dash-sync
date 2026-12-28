@@ -39,6 +39,12 @@ class SyncReport(
             if (dataSource.negativeDiscounts.isNotEmpty()) {
                 sb.appendLine("      • ❌ *Negative Discount Merchants:* ${dataSource.negativeDiscounts.size} ${dataSource.negativeDiscounts}")
             }
+            if (dataSource.channels.isNotEmpty()) {
+                sb.appendLine("      • *Where cards are used:* ${dataSource.channels}")
+            }
+            if (dataSource.notOfferedAtStores.isNotEmpty()) {
+                sb.appendLine("      • ⚠️ *Left out, online-only card but the merchant has stores:* ${dataSource.notOfferedAtStores.size} ${dataSource.notOfferedAtStores}")
+            }
         }
         
         return sb.toString()
@@ -52,5 +58,9 @@ data class DataSourceReport(
     val disabledMerchants: List<String> = listOf(),
     val newMerchants: List<String> = listOf(),
     val removedMerchants: List<String> = listOf(),
-    val negativeDiscounts: List<String> = listOf()
+    val negativeDiscounts: List<String> = listOf(),
+    /** Published merchants by where their card can be used, for a source that says. */
+    val channels: Map<String, Int> = mapOf(),
+    /** Merchants left out because their card is online only and the merchant has stores. */
+    val notOfferedAtStores: List<String> = listOf()
 )
