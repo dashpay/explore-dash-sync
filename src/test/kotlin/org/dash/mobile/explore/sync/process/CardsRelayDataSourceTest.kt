@@ -22,7 +22,8 @@ class CardsRelayDataSourceTest {
         countries: List<String> = listOf("US"),
         currency: String = "USD",
         redeemType: String? = "number",
-        delivery: CardsRelayDataSource.Endpoint.Delivery? = CardsRelayDataSource.Endpoint.Delivery("instant", null)
+        delivery: CardsRelayDataSource.Endpoint.Delivery? = CardsRelayDataSource.Endpoint.Delivery("instant", null),
+        channel: String? = null
     ) = CatalogEntry(
         id = id,
         name = name,
@@ -34,7 +35,7 @@ class CardsRelayDataSourceTest {
         website = null,
         countries = countries,
         currency = currency,
-        channel = null,
+        channel = channel,
         enabled = enabled,
         redeemType = redeemType,
         denominationsType = denominations,
@@ -72,6 +73,51 @@ class CardsRelayDataSourceTest {
             // The merger turns merchantId into gift_card_providers.sourceId, the id the wallet orders with.
             assertEquals(merchant.sourceId, merchant.merchantId)
         }
+    }
+
+    @Test
+    fun setsTheMerchantTypeFromTheChannel() {
+        val merchants = dataSource.processCatalogue(
+            listOf(
+                entry("online", "Mock Number", channel = "online"),
+                entry("store", "Mock Pin", channel = "in_store"),
+                entry("both", "Mock Barcode", channel = "Both"),
+                entry("missing", "Real Merchant"),
+                entry("new", "New Channel", channel = "phone")
+            )
+        ).associateBy { it.name }
+
+        assertEquals("online", merchants["Mock Number"]?.type)
+        assertEquals("physical", merchants["Mock Pin"]?.type)
+        assertEquals("both", merchants["Mock Barcode"]?.type)
+        // Not known, so published as before.
+        assertEquals("online", merchants["Real Merchant"]?.type)
+        assertEquals("online", merchants["New Channel"]?.type)
+
+        // Wallets show the address of a merchant that is not online, and there is none.
+        assertEquals("online", merchants["Mock Number"]?.address1)
+        assertEquals("", merchants["Mock Pin"]?.address1)
+        assertEquals("", merchants["Mock Barcode"]?.address1)
+
+        // Only a card known to be online only is kept away from stores.
+        assertEquals(setOf("online"), dataSource.onlineOnlyProducts)
+        assertEquals(
+            mapOf("both" to 1, "in_store" to 1, "not given" to 2, "online" to 1),
+            dataSource.getReport().channels
+        )
+    }
+
+    @Test
+    fun usesTheChannelOfTheProductItPublishes() {
+        val merchants = dataSource.processCatalogue(
+            listOf(
+                entry("worse", "Mock Mixed", savings = 100, channel = "online"),
+                entry("better", "Mock Mixed", savings = 300, channel = "in_store")
+            )
+        )
+
+        assertEquals("physical", merchants.single().type)
+        assertTrue(dataSource.onlineOnlyProducts.isEmpty())
     }
 
     @Test

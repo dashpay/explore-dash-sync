@@ -47,8 +47,10 @@ private const val READ_TIMEOUT_SECONDS = 60L
 /**
  * Import gift card merchants from the CardsRelay catalogue.
  *
- * CardsRelay has no locations endpoint, so every merchant becomes a single online
- * record, the same shape CTX and PiggyCards use for online redemption.
+ * CardsRelay has no locations endpoint, so every merchant becomes a single record with no
+ * address or position. Its type says where the card can be used, from the catalogue's
+ * `channel`: `online`, `physical` or `both`. A card whose channel CardsRelay does not know
+ * is `online`, the shape CTX and PiggyCards use for online redemption.
  *
  * The catalogue lists one entry per card product, and a merchant can have several:
  * a fixed and a range listing of the same card, or many fixed products under one name.
@@ -68,6 +70,12 @@ class CardsRelayDataSource(
 
     /** Names of the merchants this run published, for the new/removed merchant report. */
     val merchantList = hashSetOf<String>()
+
+    /**
+     * Ids of the published products CardsRelay says can only be used online, so they are not
+     * offered at a merchant's stores. A product with no channel is not one of them.
+     */
+    val onlineOnlyProducts = hashSetOf<String>()
     private var dataSourceReport: DataSourceReport? = null
 
     internal val baseUrl: String = when (operationMode) {
@@ -148,12 +156,13 @@ class CardsRelayDataSource(
     }
 
     /**
-     * Turns catalogue entries into one online merchant record per merchant name, and
+     * Turns catalogue entries into one merchant record per merchant name, and
      * records the report and per-entry outcomes. Separate from [getRawData] so it can be
      * tested without the network.
      */
     internal fun processCatalogue(entries: List<Endpoint.CatalogEntry>): List<MerchantData> {
         merchantList.clear()
+        onlineOnlyProducts.clear()
         outcomes.clear()
         catalogue = entries
 
@@ -197,7 +206,13 @@ class CardsRelayDataSource(
         // and let the sync publish the last good data.
         check(listed.isNotEmpty()) { "none of the ${catalogue.size} CardsRelay catalogue entries can be published" }
 
+        val unknownChannels = listed.mapNotNull { it.second.channel }.filter { channelOf(it) == null }.toSet()
+        if (unknownChannels.isNotEmpty()) {
+            logger.warn("CardsRelay: unknown channels $unknownChannels, treated as not given")
+        }
+
         val negativeDiscounts = arrayListOf<String>()
+        val channels = sortedMapOf<String, Int>()
         val merchants = arrayListOf<MerchantData>()
         listed.groupBy({ it.first }, { it.second })
             .forEach { (key, merchantProducts) ->
@@ -226,6 +241,11 @@ class CardsRelayDataSource(
                 if (merchantData.active == true && (merchantData.savingsPercentage ?: 0) < 0) {
                     negativeDiscounts.add(name)
                 }
+                val channel = channelOf(chosen.channel)
+                channels.merge(channel ?: CHANNEL_NOT_GIVEN, 1, Int::plus)
+                if (channel == CHANNEL_ONLINE) {
+                    onlineOnlyProducts.add(chosen.id.orEmpty())
+                }
                 merchantList.add(name)
                 merchants.add(merchantData)
             }
@@ -239,10 +259,15 @@ class CardsRelayDataSource(
             merchantList.size,
             merchantList.size,
             disabledMerchants = disabled.values.sorted(),
-            negativeDiscounts = negativeDiscounts
+            negativeDiscounts = negativeDiscounts,
+            channels = channels
         )
         return merchants
     }
+
+    /** The catalogue's `channel` when it is one we know, or null when it is missing or new. */
+    private fun channelOf(value: String?): String? =
+        value?.trim()?.lowercase(Locale.US)?.takeIf { it in MERCHANT_TYPES }
 
     private fun isAvailableInUS(entry: Endpoint.CatalogEntry): Boolean {
         val countries = entry.countries ?: return false
@@ -286,6 +311,7 @@ class CardsRelayDataSource(
     }
 
     private fun convert(name: String, entry: Endpoint.CatalogEntry): MerchantData {
+        val merchantType = MERCHANT_TYPES[channelOf(entry.channel)] ?: ONLINE_TYPE
         return MerchantData().apply {
             deeplink = null
             paymentMethod = "gift card"
@@ -295,7 +321,8 @@ class CardsRelayDataSource(
             merchantId = entry.id
             active = entry.enabled == true
             this.name = name
-            address1 = ONLINE_ADDRESS
+            // Wallets show the address of any merchant that is not online, and there is none.
+            address1 = if (merchantType == ONLINE_TYPE) ONLINE_ADDRESS else ""
             address2 = null
             address3 = null
             latitude = null
@@ -308,7 +335,7 @@ class CardsRelayDataSource(
             sourceId = entry.id
             logoLocation = entry.logoUrl
             coverImage = null
-            type = ONLINE_TYPE
+            type = merchantType
             redeemType = entry.redeemType
             // Already signed basis points net of fees, the unit the database uses.
             savingsPercentage = entry.savingsPercentage
@@ -352,6 +379,7 @@ class CardsRelayDataSource(
                 entry.preferred?.toString(),
                 entry.enabled?.toString(),
                 entry.redeemType,
+                entry.channel,
                 entry.savingsPercentage?.let { String.format(Locale.US, "%.2f%%", it / 100.0) },
                 entry.countries?.joinToString(", "),
                 outcomes[entry.id] ?: ""
@@ -376,7 +404,7 @@ th { background: #f4f4f4; position: sticky; top: 0; }
 <h1>CardsRelay $operationMode - $currentDate</h1>
 <p>${catalogue.size} catalogue entries, $published published.</p>
 <table>
-<thead><tr><th>Name</th><th>Display name</th><th>Id</th><th>Mode</th><th>Preferred</th><th>Enabled</th><th>Redeem type</th><th>Savings</th><th>Countries</th><th>Outcome</th></tr></thead>
+<thead><tr><th>Name</th><th>Display name</th><th>Id</th><th>Mode</th><th>Preferred</th><th>Enabled</th><th>Redeem type</th><th>Channel</th><th>Savings</th><th>Countries</th><th>Outcome</th></tr></thead>
 <tbody>
 $rows
 </tbody>
@@ -399,6 +427,17 @@ $rows
         private const val USD = "USD"
         private const val ONLINE_ADDRESS = "online"
         private const val ONLINE_TYPE = "online"
+
+        /** Report label for merchants whose card has no channel. */
+        private const val CHANNEL_NOT_GIVEN = "not given"
+        private const val CHANNEL_ONLINE = "online"
+
+        /** The database's merchant type for each catalogue channel; both wallets know all three. */
+        private val MERCHANT_TYPES = mapOf(
+            CHANNEL_ONLINE to ONLINE_TYPE,
+            "in_store" to "physical",
+            "both" to "both"
+        )
         private const val RANGE = "range"
         private const val FIXED = "fixed"
         private const val INSTANT = "instant"

@@ -1,6 +1,7 @@
 package org.dash.mobile.explore.sync.process.data
 
 import java.sql.PreparedStatement
+import java.sql.Types
 
 data class MerchantData(
     var deeplink: String? = "",
@@ -48,7 +49,14 @@ data class MerchantData(
     var satOpen: String? = "",
     var satClose: String? = "",
     var sunOpen: String? = "",
-    var sunClose: String? = ""
+    var sunClose: String? = "",
+
+    /**
+     * Writes a missing position to the explore database as NULL instead of 0,0. Only for
+     * merchants used at stores nobody gives us the locations of, and only in versions whose
+     * wallets read NULL: the lists of older ones drop such a merchant.
+     */
+    var nullPosition: Boolean = false
 ) : Data {
 
     companion object {
@@ -99,8 +107,13 @@ data class MerchantData(
             setString(ADDRESS2_COL, address2)
             setString(ADDRESS3_COL, address3)
             setString(ADDRESS4_COL, address4)
-            setDouble(LATITUDE_COL, latitude ?: 0.0)
-            setDouble(LONGITUDE_COL, longitude ?: 0.0)
+            if (nullPosition && (latitude == null || longitude == null)) {
+                setNull(LATITUDE_COL, Types.REAL)
+                setNull(LONGITUDE_COL, Types.REAL)
+            } else {
+                setDouble(LATITUDE_COL, latitude ?: 0.0)
+                setDouble(LONGITUDE_COL, longitude ?: 0.0)
+            }
             setString(WEBSITE_COL, website)
             setString(PHONE_COL, phone)
             setString(TERRITORY_COL, territory)

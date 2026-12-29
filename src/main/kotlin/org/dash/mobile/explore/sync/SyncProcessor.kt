@@ -348,15 +348,21 @@ class SyncProcessor(private val mode: OperationMode, private val debug: Boolean 
         }
 
         // CTX and PiggyCards are matched by location once. PiggyCards brands sold above
-        // face value and CardsRelay, both online records only, are then layered on a copy
+        // face value and CardsRelay, neither with store locations, are then layered on a copy
         // so v4 stays exactly as it was: released wallets cannot price a negative discount.
         val merger = MerchantLocationMerger(debug)
         val withoutCardsRelay = merger.combineMerchants(listOf(ctxData, piggyCardsData))
         val piggyCardsAboveFaceValue = piggyCardsDataSource.aboveFaceValueRecords.toList()
         logger.info("PiggyCards brands above face value, v5 only: ${piggyCardsAboveFaceValue.map { it.name }}")
-        val withCardsRelay = merger.addOnlineOnlyProvider(
-            merger.addOnlineOnlyProvider(withoutCardsRelay, piggyCardsAboveFaceValue),
-            cardsRelayData
+        val withEveryProvider = merger.addProviderWithoutLocations(
+            merger.addProviderWithoutLocations(withoutCardsRelay, piggyCardsAboveFaceValue),
+            cardsRelayData,
+            // Empty when this run has no catalogue: the last good data does not say.
+            cardsRelayDataSource.onlineOnlyProducts
+        )
+        val withCardsRelay = merger.markUsedInStores(withEveryProvider, "CTX", ctxDataSource.usedBothWays)
+        report.updateDataSourceReport(
+            cardsRelayReport.copy(notOfferedAtStores = withCardsRelay.notOfferedAtStores)
         )
         logger.info("Duplicate locations: ${withoutCardsRelay.matchInfo.size}")
 
