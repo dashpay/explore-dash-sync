@@ -173,7 +173,9 @@ class MerchantMatchingEquivalenceTest {
                 assertTrue(legacy.matchInfo.size > proximityMatches, "$label: dataset should exercise exact matching")
 
                 assertEquals(legacy.matchInfo, current.matchInfo, "$label: match records differ")
-                assertEquals(legacy.merchants, current.merchants, "$label: merged merchants differ")
+                // The old code returned repeats of one store, so collapse them before comparing
+                val legacyMerchants = MerchantLocationMerger(false).collapseDuplicateLocations(legacy.merchants)
+                assertEquals(legacyMerchants, current.merchants, "$label: merged merchants differ")
                 assertEquals(
                     legacy.giftCardProviders.toList(),
                     current.giftCardProviders.toList(),
