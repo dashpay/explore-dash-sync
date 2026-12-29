@@ -30,6 +30,22 @@ class CTXSpendDataSourceTest {
     }
 
     @Test
+    fun knowsTheMerchantsUsedBothWays() {
+        fun ofType(type: String?) = JsonObject().apply {
+            if (type == null) add("type", JsonNull.INSTANCE) else addProperty("type", type)
+        }
+        val merchants = mapOf(
+            "any" to ofType("any"),
+            "online" to ofType("online"),
+            "physical" to ofType("physical"),
+            "null" to ofType(null),
+            "missing" to JsonObject()
+        )
+
+        assertEquals(setOf("any"), dataSource.idsUsedBothWays(merchants))
+    }
+
+    @Test
     fun survivesAJsonNullName() {
         // Gson returns a JsonNull instance for "name": null, and JsonNull.getAsString()
         // throws, which aborted the whole sync rather than this one merchant.

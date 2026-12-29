@@ -11,7 +11,9 @@ import kotlin.math.*
 data class CombinedResult(
     val merchants: List<MerchantData>,
     val giftCardProviders: Collection<GiftCardProvider>,
-    val matchInfo: List<MerchantLocationMerger.MatchInfo>
+    val matchInfo: List<MerchantLocationMerger.MatchInfo>,
+    /** Merchants [MerchantLocationMerger.addProviderWithoutLocations] left out. */
+    val notOfferedAtStores: List<String> = emptyList()
 )
 
 class MerchantLocationMerger(private val debug: Boolean) {
@@ -19,6 +21,9 @@ class MerchantLocationMerger(private val debug: Boolean) {
 
     companion object {
         private const val ONLINE_TYPE = "online"
+        private const val PHYSICAL_TYPE = "physical"
+        private const val BOTH_TYPE = "both"
+        private val TYPES_WITHOUT_LOCATION = setOf(ONLINE_TYPE, PHYSICAL_TYPE, BOTH_TYPE)
     }
 
     data class CoordinateMatch(
@@ -199,66 +204,128 @@ class MerchantLocationMerger(private val debug: Boolean) {
     }
 
     /**
-     * Adds a provider that has only online records, such as CardsRelay, to an
+     * Adds a provider that has no store locations, such as CardsRelay, to an
      * already-combined result. With no storefronts there is nothing to match by
      * location, so each record joins by name:
      *
-     *  - If [base] has an online record with the same normalized name, the provider is
-     *    attached to that merchant and the record keeps the better of the two savings.
-     *  - Otherwise the record is added as a new online merchant. Its id comes from
-     *    [MerchantNameNormalizer], so a merchant [base] has only as storefronts still
-     *    shares its id and gets this provider at those locations too.
+     *  - If [base] has a listing without a location for the same normalized name, the
+     *    provider is attached to that merchant and the listing keeps the better of the two
+     *    savings. Its type stays as it is, because it describes the other providers' cards too.
+     *  - If [base] has the merchant only as storefronts, the provider is attached to them.
+     *    Unless the card is for stores only, the merchant also gets an online listing.
+     *  - Otherwise the record is added as a new merchant, with its own type. Unless it is
+     *    online, its position is NULL in the explore database: it has stores, but nobody
+     *    says where.
+     *
+     * Ids come from [MerchantNameNormalizer], so every record of a merchant shares one and a
+     * provider is offered at all of them. A record in [onlineOnlyProducts] cannot be used at
+     * stores, so it is left out when the merchant has any, and named in
+     * [CombinedResult.notOfferedAtStores].
      *
      * [base] is not modified: the sync publishes it unchanged in database versions
      * whose wallets do not know this provider.
      */
-    fun addOnlineOnlyProvider(base: CombinedResult, onlineOnly: List<MerchantData>): CombinedResult {
+    fun addProviderWithoutLocations(
+        base: CombinedResult,
+        records: List<MerchantData>,
+        onlineOnlyProducts: Set<String> = emptySet()
+    ): CombinedResult {
         val merchants = ArrayList(base.merchants)
         val providers = linkedMapOf<String, GiftCardProvider>()
         base.giftCardProviders.forEach { providers["${it.merchantId}_${it.provider}"] = it }
 
-        // Index of each online record by name, built once: base holds over 100k records.
-        val onlineIndex = hashMapOf<String, Int>()
+        // Built once: base holds over 100k records.
+        val listingIndex = hashMapOf<String, Int>() // name -> listing without a location
+        val withStores = hashSetOf<String>() // ids of merchants with storefronts
         merchants.forEachIndexed { index, merchant ->
             val name = merchant.name
-            if (merchant.type == ONLINE_TYPE && name != null) {
-                onlineIndex.putIfAbsent(name, index)
+            if (merchant.type == PHYSICAL_TYPE) {
+                merchant.merchantId?.let { withStores.add(it) }
+            } else if (merchant.type == ONLINE_TYPE && name != null) {
+                listingIndex.putIfAbsent(name, index)
             }
         }
 
         var attached = 0
-        onlineOnly.forEach { item ->
+        val notOfferedAtStores = arrayListOf<String>()
+        records.forEach { item ->
             val sourceMerchantId = item.merchantId
             val itemName = item.name
-            if (item.type != ONLINE_TYPE || itemName == null || sourceMerchantId == null) {
-                logger.warn("skipping record that is not an online merchant: {} from {}", itemName, item.source)
+            if (item.type !in TYPES_WITHOUT_LOCATION || itemName == null || sourceMerchantId == null) {
+                logger.warn("skipping incomplete record: {} ({}) from {}", itemName, item.type, item.source)
                 return@forEach
             }
             MerchantNameNormalizer.add(itemName, item.logoLocation, null)
             val normalizedName = MerchantNameNormalizer.getNormalizedName(itemName) ?: itemName
 
-            val existingIndex = onlineIndex[normalizedName]
+            val existingIndex = listingIndex[normalizedName]
+            val merchantId = existingIndex?.let { merchants[it].merchantId }
+                ?: MerchantNameNormalizer.getUniqueId(itemName)
+            val hasStores = merchantId in withStores
+            if (hasStores && sourceMerchantId in onlineOnlyProducts) {
+                notOfferedAtStores.add(normalizedName)
+                return@forEach
+            }
+            addGiftcardProvider(item.copy(merchantId = merchantId), sourceMerchantId, providers)
+
             if (existingIndex != null) {
                 val existing = merchants[existingIndex]
                 merchants[existingIndex] = existing.copy(savingsPercentage = bestSavings(existing, item))
-                addGiftcardProvider(item.copy(merchantId = existing.merchantId), sourceMerchantId, providers)
+                attached++
+            } else if (hasStores && item.type == PHYSICAL_TYPE) {
                 attached++
             } else {
-                val newItem = item.copy(
-                    merchantId = MerchantNameNormalizer.getUniqueId(itemName),
-                    name = normalizedName,
-                    logoLocation = MerchantNameNormalizer.getLogo(itemName)
+                // Its stores are listed already, so this is only its online side.
+                val type = if (hasStores) ONLINE_TYPE else item.type
+                listingIndex[normalizedName] = merchants.size
+                merchants.add(
+                    item.copy(
+                        merchantId = merchantId,
+                        name = normalizedName,
+                        logoLocation = MerchantNameNormalizer.getLogo(itemName),
+                        type = type,
+                        address1 = if (hasStores) ONLINE_TYPE else item.address1,
+                        nullPosition = type != ONLINE_TYPE
+                    )
                 )
-                onlineIndex[normalizedName] = merchants.size
-                merchants.add(newItem)
-                addGiftcardProvider(newItem, sourceMerchantId, providers)
             }
         }
+        if (notOfferedAtStores.isNotEmpty()) {
+            logger.warn("left out, online-only card but the merchant has stores: $notOfferedAtStores")
+        }
         logger.info(
-            "online-only provider: {} records, {} joined existing merchants, {} added",
-            onlineOnly.size, attached, merchants.size - base.merchants.size
+            "provider without locations: {} records, {} joined existing merchants, {} added",
+            records.size, attached, merchants.size - base.merchants.size
         )
-        return CombinedResult(merchants, providers.values.toList(), base.matchInfo)
+        return CombinedResult(merchants, providers.values.toList(), base.matchInfo, notOfferedAtStores)
+    }
+
+    /**
+     * Marks the online listing of a merchant that [provider] says is used in stores too as
+     * "both", when no provider gives us any of its stores. Its position becomes NULL, as in
+     * [addProviderWithoutLocations]. A merchant with stores keeps its online listing: the
+     * stores already show that it can be used there.
+     *
+     * [productIds] are the provider's own ids. [base] is not modified. Call this last:
+     * [addProviderWithoutLocations] only joins listings that are still online.
+     */
+    fun markUsedInStores(base: CombinedResult, provider: String, productIds: Set<String>): CombinedResult {
+        val usedInStores = base.giftCardProviders
+            .filter { it.provider == provider && it.sourceId in productIds }
+            .mapNotNullTo(hashSetOf()) { it.merchantId }
+        base.merchants.forEach { if (it.type == PHYSICAL_TYPE) usedInStores.remove(it.merchantId) }
+
+        val marked = arrayListOf<String?>()
+        val merchants = base.merchants.map { merchant ->
+            if (merchant.type == ONLINE_TYPE && merchant.merchantId in usedInStores) {
+                marked.add(merchant.name)
+                merchant.copy(type = BOTH_TYPE, address1 = "", nullPosition = true)
+            } else {
+                merchant
+            }
+        }
+        logger.info("$provider merchants also used in stores we have no locations of: ${marked.size} $marked")
+        return base.copy(merchants = merchants)
     }
 
     /**
